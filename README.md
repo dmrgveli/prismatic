@@ -11,16 +11,6 @@ Prismatic connects directly to the local League Client API (LCU) and Riot's regi
 
 ---
 
-## Screenshots
-
-### Playstyle DNA & Career Recap
-![Prismatic Career Recap & DNA](docs/screenshots/recap-dna.jpg)
-
-### Live 5v5 Draft Analysis
-![Prismatic Draft Analysis](docs/screenshots/draft-analysis.jpg)
-
----
-
 ## Features
 
 ### MacBook Notch Dynamic Island & Mini Champ Select HUD
