@@ -1,0 +1,21 @@
+# macOS & SwiftPM
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+*.dmg
+
+# Local workspace & internal docs
+.agent/
+.impeccable/
+.superpowers/
+docs/superpowers/
+team/
+DESIGN.md
+PRODUCT.md
+
+# Unrelated files
+*.pptx
+*.pdf
