@@ -4,7 +4,8 @@ set -euo pipefail
 APP_NAME="Prismatic"
 EXECUTABLE_NAME="MayhemCompanion"
 BUNDLE_ID="com.prismatic.AramMayhemCompanion"
-VERSION="1.2.5"
+VERSION="1.3.0"
+BUILD="12"
 
 STAGE_DIR="/tmp/prismatic-dmg-stage"
 APP_BUNDLE="${STAGE_DIR}/${APP_NAME}.app"
@@ -24,8 +25,19 @@ fi
 
 echo "2/4 Installing Hextech Prismatic macOS App Icon (PrismaticIcon.icns)..."
 rm -rf "${STAGE_DIR}" "${DMG_TMP}"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources" "${APP_BUNDLE}/Contents/Resources/RankEmblems"
 cp "${REPO_ROOT}/docs/icon/PrismaticIcon.icns" "${APP_BUNDLE}/Contents/Resources/PrismaticIcon.icns"
+if [[ -d "${REPO_ROOT}/docs/rank_emblems" ]]; then
+  cp "${REPO_ROOT}/docs/rank_emblems/"*.png "${APP_BUNDLE}/Contents/Resources/RankEmblems/" || true
+fi
+
+# Fonts (with their licences) and textures of the themes. Without them every theme falls back to system faces.
+SKINS="${REPO_ROOT}/Sources/MayhemCompanion/Resources/Skins"
+if [[ ! -d "${SKINS}/Fonts" || ! -d "${SKINS}/Textures" ]]; then
+  echo "Error: theme resources not found at ${SKINS}"
+  exit 1
+fi
+cp -R "${SKINS}" "${APP_BUNDLE}/Contents/Resources/Skins"
 
 echo "3/4 Assembling ${APP_NAME}.app bundle..."
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${EXECUTABLE_NAME}"
@@ -55,7 +67,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>11</string>
+    <string>${BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

@@ -189,6 +189,9 @@ public struct MayhemAugment: Codable, Sendable, Identifiable, Hashable {
     public let rarity: AugmentRarity
     public let iconPath: String?
 
+    /// The name without the number that keeps unnamed augments apart.
+    public var title: String { name.range(of: #" \(#\d+\)$"#, options: .regularExpression).map { String(name[..<$0.lowerBound]) } ?? name }
+
     public var iconURL: URL? {
         guard let iconPath, !iconPath.isEmpty else { return nil }
         if iconPath.hasPrefix("http") {
@@ -199,4 +202,70 @@ public struct MayhemAugment: Codable, Sendable, Identifiable, Hashable {
             .lowercased()
         return URL(string: "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/\(cleaned)")
     }
+}
+
+// MARK: - Draft Comp Coverage, Bench Fix-It & Live Counter-Item Advisor
+
+public enum CompHoleTag: String, Sendable, CaseIterable, Identifiable {
+    case needsFrontline = "NEEDS FRONTLINE"
+    case allAP = "ALL AP"
+    case allAD = "ALL AD"
+    case lowCC = "LOW CC"
+    case lowEngage = "LOW ENGAGE"
+    case lowWaveclear = "LOW WAVECLEAR"
+
+    public var id: String { rawValue }
+}
+
+public struct DraftCompCoverage: Sendable, Equatable {
+    public let adScore: Double
+    public let apScore: Double
+    public let tankScore: Double
+    public let engageScore: Double
+    public let ccScore: Double
+    public let waveclearScore: Double
+    public let adSharePct: Double
+    public let apSharePct: Double
+    public let tankSharePct: Double
+    public let holes: [CompHoleTag]
+    public let summaryLabel: String
+
+    public static let empty = DraftCompCoverage(
+        adScore: 0, apScore: 0, tankScore: 0,
+        engageScore: 0, ccScore: 0, waveclearScore: 0,
+        adSharePct: 50, apSharePct: 50, tankSharePct: 0,
+        holes: [], summaryLabel: "Balanced"
+    )
+}
+
+public struct BenchFixRecommendation: Identifiable, Sendable, Equatable {
+    public let championId: Int
+    public let fixScore: Double
+    public let fixesHoles: [CompHoleTag]
+    public let reasonBadge: String
+    public let isStrongFix: Bool
+
+    public var id: Int { championId }
+}
+
+public enum CounterAdviceKind: String, Sendable, CaseIterable, Identifiable {
+    case grievousWounds = "GRIEVOUS WOUNDS"
+    case magicResist = "MAGIC RESIST"
+    case armorPen = "% ARMOR PEN"
+    case tenacityOrQSS = "TENACITY / QSS"
+    case hpShred = "% HP SHRED"
+
+    public var id: String { rawValue }
+}
+
+public struct LiveCounterAdvice: Identifiable, Sendable, Equatable {
+    public let kind: CounterAdviceKind
+    public let title: String
+    public let itemExamples: String
+    public let reason: String
+    public let triggerChampionIds: [Int]
+    public let triggerChampionNames: [String]
+    public let priority: Int
+
+    public var id: String { kind.rawValue }
 }

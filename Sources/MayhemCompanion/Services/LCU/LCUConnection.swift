@@ -152,6 +152,7 @@ public actor LCUClient {
     private let session: URLSession
     private let delegate: LocalhostTrustDelegate
     private let decoder: JSONDecoder
+    private let encoder: JSONEncoder
 
     public init() {
         let delegate = LocalhostTrustDelegate()
@@ -160,8 +161,8 @@ public actor LCUClient {
         config.timeoutIntervalForResource = 15
         self.delegate = delegate
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let decoder = JSONDecoder()
-        self.decoder = decoder
+        self.decoder = JSONDecoder()
+        self.encoder = JSONEncoder()
     }
 
     public func updateCredentials(_ newCreds: LCUCredentials?) {
@@ -214,12 +215,12 @@ public actor LCUClient {
     }
 
     public func post<Body: Encodable & Sendable>(_ path: String, body: Body) async throws {
-        let encoded = try JSONEncoder().encode(body)
+        let encoded = try encoder.encode(body)
         _ = try await requestData(method: "POST", path: path, body: encoded)
     }
 
     public func put<Body: Encodable & Sendable>(_ path: String, body: Body) async throws {
-        let encoded = try JSONEncoder().encode(body)
+        let encoded = try encoder.encode(body)
         _ = try await requestData(method: "PUT", path: path, body: encoded)
     }
 }

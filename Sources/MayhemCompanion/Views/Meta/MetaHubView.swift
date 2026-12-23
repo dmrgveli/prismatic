@@ -2,35 +2,85 @@ import SwiftUI
 
 public struct MetaHubView: View {
     public enum MetaSubTab: String, CaseIterable, Identifiable {
-        case champions = "CHAMPIONS"
-        case augments = "AUGMENTS"
+        case champions = "Tier list"
+        case augments = "Augments"
+        case balance = "Buffs and nerfs"
         public var id: String { rawValue }
     }
 
     public enum AramMetaVariant: String, CaseIterable, Identifiable {
-        case mayhem = "ARAM: MAYHEM"
-        case classic = "CLASSIC ARAM"
+        case mayhem = "Mayhem"
+        case classic = "Classic ARAM"
         public var id: String { rawValue }
     }
 
+    public enum BalanceSentimentFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case buffed = "Buffed"
+        case nerfed = "Nerfed"
+        case mixed = "Both"
+        public var id: String { rawValue }
+    }
+
+    public enum BalanceStatFilter: String, CaseIterable, Identifiable {
+        case all = "Every stat"
+        case dmgDealt = "Damage dealt"
+        case dmgTaken = "Damage taken"
+        case abilityHaste = "Ability haste"
+        case tenacity = "Tenacity"
+        case healing = "Healing"
+        case shielding = "Shielding"
+        public var id: String { rawValue }
+    }
+
+    public enum BalanceSortOrder: String, CaseIterable, Identifiable {
+        case biggestBuff = "Helped most"
+        case biggestNerf = "Held back most"
+        case dmgDealt = "Damage dealt"
+        case dmgTaken = "Damage taken"
+        case alphabetical = "Name"
+        public var id: String { rawValue }
+    }
+
+    private struct BalanceExplorerRow: Identifiable {
+        let champion: ChampionSummary
+        let modifier: AramBalanceModifier
+        let pills: [AramBalanceModifier.Pill]
+        let netScore: Double
+        let hasBuff: Bool
+        let hasNerf: Bool
+
+        var id: Int { champion.id }
+        var isMixed: Bool { hasBuff && hasNerf }
+        var isNetBuffed: Bool { netScore > 0.05 || (abs(netScore) <= 0.05 && modifier.overallSentiment > 0) }
+        var isNetNerfed: Bool { netScore < -0.05 || (abs(netScore) <= 0.05 && modifier.overallSentiment < 0) }
+    }
+
     @Environment(AppState.self) private var appState
-    @Environment(\.modeAccent) private var modeAccent
 
     @State private var selectedTab: MetaSubTab = .champions
     @State private var variant: AramMetaVariant = .mayhem
     @State private var selectedChampionId: Int? = nil
+    @State private var detailOriginTab: MetaSubTab = .champions
 
     // Champions Tier List filters
     @State private var champSearch: String = ""
-    @State private var champRoleFilter: String = "ALL"
-    @State private var hoveredChampionId: Int? = nil
+    @State private var champRoleFilter = "All"
 
-    // Augments Codex filters
+    // Augments Codex filters & cached personal stats
     @State private var augmentRarityFilter: AugmentRarity? = nil
     @State private var augmentSearch: String = ""
-    @State private var inspectedAugmentId: Int? = nil
+    @State private var shownAugments = 30
+    @State private var cachedPersonalAugmentStats: [Int: AugmentArchiveStat] = [:]
 
-    private let championRoles = ["ALL", "Assassin", "Fighter", "Mage", "Marksman", "Support", "Tank"]
+    // ARAM Balance Modifiers Explorer state
+    @State private var balanceSearch: String = ""
+    @State private var balanceSentiment: BalanceSentimentFilter = .all
+    @State private var balanceStatFilter: BalanceStatFilter = .all
+    @State private var balanceSort: BalanceSortOrder = .biggestBuff
+    @State private var cachedBalanceRows: [BalanceExplorerRow] = []
+
+    private let championRoles = ["All", "Assassin", "Fighter", "Mage", "Marksman", "Support", "Tank"]
 
     public init() {}
 
@@ -38,54 +88,32 @@ public struct MetaHubView: View {
         !appState.opggMayhemChampions.isEmpty || !appState.opggAramChampions.isEmpty
     }
 
+    private var archiveFingerprint: String {
+        let m = appState.archiveStore.matches
+        return "\(m.count)-\(m.first?.gameId ?? 0)-\(m.last?.gameId ?? 0)"
+    }
+
+    private var staticBalanceFingerprint: String {
+        "\(appState.staticData.championsById.count)-\(appState.staticData.aramBalanceById.count)-\(appState.staticData.lastUpdated.timeIntervalSinceReferenceDate)"
+    }
+
     public var body: some View {
-        VStack(spacing: 0) {
-            metaTopToolbar
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-            if !hasData {
-                emptyOrLoadingState
-            } else {
-                Group {
-                    switch selectedTab {
-                    case .champions:
-                        if let champId = selectedChampionId {
-                            OPGGAramChampionDetailView(
-                                championId: champId,
-                                isMayhemMode: variant == .mayhem,
-                                onBack: {
-                                    withAnimation(.easeOut(duration: 0.16)) { selectedChampionId = nil }
-                                }
-                            )
-                        } else {
-                            championsTierListView
-                        }
-                    case .augments:
-                        augmentsCodexView
-                    }
+        MetaPages(tabs: MetaSubTab.allCases, tab: Binding { selectedTab } set: { selectedTab = $0; selectedChampionId = nil }, title: { $0.rawValue }, key: "\(selectedTab.rawValue)-\(variant.rawValue)-\(selectedChampionId ?? -1)") {
+            if selectedTab == .champions { SkinTabs(AramMetaVariant.allCases, selection: $variant, padding: 10) { $0.rawValue } }
+        } page: {
+            if let champId = selectedChampionId {
+                OPGGAramChampionDetailView(championId: champId, isMayhemMode: variant == .mayhem) {
+                    selectedChampionId = nil
+                    selectedTab = detailOriginTab
                 }
-                .id("\(selectedTab.rawValue)-\(variant.rawValue)-\(selectedChampionId ?? -1)")
-                .transition(.opacity)
-                .animation(.easeOut(duration: 0.16), value: selectedTab)
-                .animation(.easeOut(duration: 0.16), value: variant)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                switch selectedTab {
+                case .champions: if hasData { championsTierListView } else { MetaMissing() }
+                case .augments: augmentsCodexView
+                case .balance: balanceExplorerView
+                }
             }
-
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-            HStack(spacing: 8) {
-                Text(variant == .mayhem ? "Global ARAM: Mayhem Meta" : "Global Classic ARAM Meta")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(AppTheme.inkMuted)
-                Spacer()
-                Text("OP.GG Live API & CommunityDragon")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(AppTheme.inkMuted)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 7)
-            .background(AppTheme.panel)
         }
-        .background(AppTheme.canvas)
         .onAppear {
             applyNavigationRequests()
             if !hasData && !appState.isLoadingOPGGMeta {
@@ -98,137 +126,42 @@ public struct MetaHubView: View {
         .onChange(of: appState.requestedMetaChampionId) { _, _ in
             applyNavigationRequests()
         }
+        .task(id: archiveFingerprint) {
+            let stats = MatchArchiveService.aggregateByAugment(
+                appState.archiveStore.matches.filter(\.isMayhem)
+            )
+            cachedPersonalAugmentStats = Dictionary(
+                stats.map { ($0.augmentId, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+        .task(id: staticBalanceFingerprint) {
+            cachedBalanceRows = buildBalanceExplorerRows()
+        }
     }
 
     private func applyNavigationRequests() {
         if let reqTab = appState.requestedMetaSubTab {
-            switch reqTab {
-            case "CHAMPIONS": selectedTab = .champions
-            case "AUGMENTS": selectedTab = .augments
+            switch reqTab.uppercased() {
+            case "CHAMPIONS":
+                selectedTab = .champions
+                selectedChampionId = nil
+            case "AUGMENTS":
+                selectedTab = .augments
+                selectedChampionId = nil
+            case "BALANCE", "ARAM BALANCE":
+                selectedTab = .balance
+                selectedChampionId = nil
             default: break
             }
             appState.requestedMetaSubTab = nil
         }
         if let reqChamp = appState.requestedMetaChampionId {
+            detailOriginTab = .champions
             selectedChampionId = reqChamp
             selectedTab = .champions
             appState.requestedMetaChampionId = nil
         }
-    }
-
-    // MARK: - Top Navigation Bar
-
-    private var metaTopToolbar: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                subTabStrip
-                if selectedTab == .champions {
-                    variantStrip
-                }
-                Spacer(minLength: 8)
-                refreshMetaControls
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    subTabStrip
-                    if selectedTab == .champions {
-                        variantStrip
-                    }
-                }
-                HStack {
-                    Spacer()
-                    refreshMetaControls
-                }
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(AppTheme.panel)
-    }
-
-    private var subTabStrip: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(MetaSubTab.allCases.enumerated()), id: \.element.id) { idx, tab in
-                SavilleSegmentButton(
-                    tab.rawValue,
-                    isSelected: selectedTab == tab,
-                    accent: modeAccent,
-                    horizontalPadding: 11,
-                    verticalPadding: 6
-                ) {
-                    selectedTab = tab
-                    if tab != .champions { selectedChampionId = nil }
-                }
-                .fixedSize(horizontal: true, vertical: true)
-                .overlay(alignment: .trailing) {
-                    if idx < MetaSubTab.allCases.count - 1 {
-                        Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                    }
-                }
-            }
-        }
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-    }
-
-    private var variantStrip: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(AramMetaVariant.allCases.enumerated()), id: \.element.id) { idx, v in
-                SavilleSegmentButton(
-                    v.rawValue,
-                    isSelected: variant == v,
-                    accent: AppTheme.cyan,
-                    horizontalPadding: 9,
-                    verticalPadding: 6
-                ) {
-                    variant = v
-                }
-                .fixedSize(horizontal: true, vertical: true)
-                .overlay(alignment: .trailing) {
-                    if idx < AramMetaVariant.allCases.count - 1 {
-                        Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                    }
-                }
-            }
-        }
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-    }
-
-    private var refreshMetaControls: some View {
-        HStack(spacing: 8) {
-            if !appState.opggMetaPatch.isEmpty {
-                EditorialTag("PATCH \(appState.opggMetaPatch)", color: AppTheme.cyan)
-            }
-            Button(appState.isLoadingOPGGMeta ? "SYNCING..." : "REFRESH") {
-                Task { await appState.refreshOPGGMeta(force: true) }
-            }
-            .buttonStyle(EditorialOutlineButtonStyle())
-            .disabled(appState.isLoadingOPGGMeta)
-        }
-    }
-
-    private var emptyOrLoadingState: some View {
-        VStack(spacing: 14) {
-            Spacer()
-            if appState.isLoadingOPGGMeta {
-                ProgressView()
-                    .controlSize(.regular)
-                EditorialLabel("LOADING LIVE OP.GG ARAM & MAYHEM META...", color: modeAccent)
-            } else {
-                EditorialLabel("OP.GG META NOT LOADED", color: AppTheme.crimson)
-                Text("Download global OP.GG ARAM: Mayhem & Classic ARAM tier lists, builds, and recommended augments.")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-                Button("LOAD OP.GG META") {
-                    Task { await appState.refreshOPGGMeta(force: true) }
-                }
-                .buttonStyle(EditorialPrimaryButtonStyle())
-            }
-            Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(24)
     }
 
     // MARK: - Sub-Tab 1: Champions Tier List (ARAM: Mayhem | Classic ARAM)
@@ -283,192 +216,63 @@ public struct MetaHubView: View {
     }
 
     private var championsTierListView: some View {
-        let filteredChamps = unifiedRows.filter { row in
-            let matchesSearch = champSearch.isEmpty
-                || row.name.localizedCaseInsensitiveContains(champSearch)
-                || row.alias.localizedCaseInsensitiveContains(champSearch)
-            let matchesRole = champRoleFilter == "ALL"
-                || row.roles.contains(where: { $0.caseInsensitiveCompare(champRoleFilter) == .orderedSame })
-            return matchesSearch && matchesRole
+        let rows = unifiedRows.filter { row in
+            let matchesSearch = champSearch.isEmpty || row.name.localizedCaseInsensitiveContains(champSearch) || row.alias.localizedCaseInsensitiveContains(champSearch)
+            return matchesSearch && (champRoleFilter == "All" || row.roles.contains { $0.caseInsensitiveCompare(champRoleFilter) == .orderedSame })
         }
-        let grouped = Dictionary(grouping: filteredChamps, by: \.tier)
-        let tierOrder = [0, 1, 2, 3, 4, 5]
+        let picks = rows.map { row in
+            MetaPick(
+                id: "\(row.championId)", championId: row.championId, tier: row.tier, rank: row.rank, rate: row.winRate.map { $0 * 100 },
+                note: [row.roles.first.map(AppTheme.sentenceCase) ?? "", row.play > 0 ? "\(formatCompactGames(row.play)) games" : ""].filter { !$0.isEmpty }.joined(separator: ", "),
+                role: row.roles.first.map(AppTheme.sentenceCase) ?? ""
+            )
+        }.sorted { $0.rank < $1.rank }
+        let grouped = Dictionary(grouping: picks, by: \.tier), tiers = grouped.keys.sorted()
+        let held = appState.champSelectSession?.localPlayer.flatMap { me in rows.first { $0.championId == me.championId } }
 
-        return VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    Text(variant == .mayhem ? "ARAM: Mayhem Tier List" : "Classic ARAM Tier List")
-                        .font(.system(size: 20, weight: .semibold))
-                        .tracking(-0.4)
-                        .foregroundStyle(AppTheme.inkPrimary)
-                    Text("\(filteredChamps.count) Champions")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(modeAccent)
+        return ArchivePage(spacing: 22) {
+            FilterLine(hint: "Search champions", search: $champSearch) { SkinTabs(championRoles, selection: $champRoleFilter, padding: 9, folds: true) { $0 } }
+            if let held {
+                HStack(spacing: 14) {
+                    ChampionAvatarView(champion: appState.staticData.championsById[held.championId], size: 46, borderColor: AppTheme.accent)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("You are holding \(held.name)").font(AppTheme.title(19)).foregroundStyle(AppTheme.inkPrimary)
+                        Text("\(MetaPick.title(tier: held.tier)), number \(held.rank) on this patch").font(AppTheme.font(14)).foregroundStyle(AppTheme.inkSecondary)
+                    }
                     Spacer()
-                    searchField(placeholder: "Search champion...", text: $champSearch)
+                    Button("Build and augments") { open(held.championId, from: .champions) }.buttonStyle(EditorialPrimaryButtonStyle())
                 }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    roleFilterStrip
-                }
+                .padding(14)
+                .skinPlate(AppTheme.panel, AppTheme.accent)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(AppTheme.surface)
-
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if let localChampId = appState.champSelectSession?.localPlayer?.championId,
-                       localChampId > 0,
-                       let liveRow = unifiedRows.first(where: { $0.championId == localChampId }) {
-                        HStack(spacing: 12) {
-                            EditorialTag("LIVE PICK", color: modeAccent, filled: true)
-                            Text("CURRENTLY HOLDING \(liveRow.name.uppercased()) (\(liveRow.tierLabel) • #\(liveRow.rank))")
-                                .font(.system(size: 11, weight: .black, design: .monospaced))
-                                .foregroundStyle(AppTheme.inkPrimary)
-                            Spacer()
-                            Button("Open Build & Augments") {
-                                selectedChampionId = localChampId
-                            }
-                            .buttonStyle(EditorialPrimaryButtonStyle())
-                        }
-                        .padding(12)
-                        .background(modeAccent.opacity(0.08))
-                        .overlay(Rectangle().strokeBorder(modeAccent, lineWidth: 1))
-                    }
-
-                    ForEach(tierOrder, id: \.self) { tier in
-                        if let list = grouped[tier], !list.isEmpty {
-                            let tierColor = AppTheme.color(forOPGGTier: tier, accent: modeAccent)
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 8) {
-                                    EditorialTag(OPGGMetaService.tierLabel(for: tier), color: tierColor, filled: tier == 0)
-                                    Text("\(list.count) CHAMPIONS")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(AppTheme.inkSecondary)
-                                    Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                                }
-
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 175, maximum: 235), spacing: 10)], spacing: 10) {
-                                    ForEach(list) { row in
-                                        championTierCard(row, tierColor: tierColor)
-                                    }
-                                }
-                            }
-                        }
+            if picks.isEmpty {
+                NothingFound(title: "No such champion", hint: "Nobody on the tier list fits this search.", action: ("Show everybody", { champSearch = ""; champRoleFilter = "All" }))
+            } else if picks.count <= 12 {
+                TierWall(title: champRoleFilter == "All" ? "Found" : "\(champRoleFilter)s", picks: picks) { open($0.championId, from: .champions) }
+            } else {
+                ForEach(tiers, id: \.self) { tier in
+                    let list = grouped[tier] ?? []
+                    if tier == tiers.first, list.count <= 14 {
+                        TierWall(title: MetaPick.title(tier: tier), picks: list) { open($0.championId, from: .champions) }
+                    } else {
+                        TierShelf(tier: tier, picks: list) { open($0.championId, from: .champions) }
                     }
                 }
-                .padding(18)
             }
         }
     }
 
-    private var roleFilterStrip: some View {
-        HStack(spacing: 4) {
-            ForEach(championRoles, id: \.self) { role in
-                let active = champRoleFilter == role
-                Button {
-                    champRoleFilter = role
-                } label: {
-                    Text(role)
-                        .font(.system(size: 11, weight: active ? .bold : .medium))
-                        .foregroundStyle(active ? AppTheme.canvas : AppTheme.inkSecondary)
-                        .padding(.horizontal, 8.5)
-                        .padding(.vertical, 4.5)
-                        .background(active ? AppTheme.inkPrimary : AppTheme.panel)
-                        .overlay(Rectangle().strokeBorder(active ? AppTheme.inkPrimary : AppTheme.hairline, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private func championTierCard(_ row: UnifiedAramRow, tierColor: Color) -> some View {
-        let localSummary = appState.staticData.championsById[row.championId]
-        let wrPct = (row.winRate ?? 0.5) * 100.0
-        let wrColor = wrPct >= 51.5 ? modeAccent : (wrPct < 48.0 ? AppTheme.crimson : AppTheme.inkPrimary)
-        let isLiveHeld = appState.champSelectSession?.localPlayer?.championId == row.championId
-        let isHovered = hoveredChampionId == row.championId
-        let isDecoded = isHovered || isLiveHeld
-
-        return Button {
-            selectedChampionId = row.championId
-        } label: {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 10) {
-                    ChampionAvatarView(
-                        champion: localSummary ?? ChampionSummary(id: row.championId, name: row.name, alias: row.alias, squarePortraitPath: nil, roles: row.roles),
-                        size: 42,
-                        borderColor: isDecoded ? AppTheme.inkPrimary : tierColor.opacity(0.65)
-                    )
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(AppTheme.inkPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        HStack(spacing: 6) {
-                            Text("#\(row.rank)")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(tierColor)
-                            if row.winRate != nil {
-                                Text(String(format: "%.1f%%", wrPct))
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(wrColor)
-                            }
-                            if row.play > 0 {
-                                Text(formatCompactGames(row.play))
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkMuted)
-                            }
-                        }
-                        HStack(spacing: 6) {
-                            if let firstTag = row.roles.first {
-                                Text(firstTag)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(AppTheme.inkMuted)
-                            }
-                            Spacer(minLength: 2)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                if let wr = row.winRate {
-                    SavilleSignalReadout(
-                        fraction: min(max((wr - 0.42) / 0.16, 0.08), 1.0),
-                        segments: 10,
-                        activeColor: wrColor,
-                        cellHeight: 3
-                    )
-                    .help(String(format: "Win Rate Signal Meter: %.1f%% (1 cell = 42%%, 5 cells = 50%%, 10 cells = 58%%+)", wr * 100.0))
-                }
-            }
-            .padding(10)
-            .background(isDecoded ? AppTheme.surfaceHover : AppTheme.panel)
-            .overlay(Rectangle().strokeBorder(isDecoded ? AppTheme.inkPrimary.opacity(0.85) : AppTheme.hairline, lineWidth: 1))
-            .reactBitsSpotlight(color: modeAccent, radius: 110)
-            .reactBitsChromaGrid()
-            .skiperBracketFocus(accent: modeAccent, cornerLength: 7)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            hoveredChampionId = hovering ? row.championId : (hoveredChampionId == row.championId ? nil : hoveredChampionId)
-        }
+    private func open(_ champion: Int, from tab: MetaSubTab) {
+        detailOriginTab = tab
+        selectedChampionId = champion
     }
 
     // MARK: - Sub-Tab 2: Augments Codex (CommunityDragon + Your Personal Mayhem Stats)
 
     private var augmentsCodexView: some View {
-        let personalByAug = Dictionary(
-            uniqueKeysWithValues: MatchArchiveService.aggregateByAugment(
-                appState.archiveStore.matches.filter(\.isMayhem)
-            ).map { ($0.augmentId, $0) }
-        )
+        let personalByAug = cachedPersonalAugmentStats
 
-        let filtered = appState.staticData.namedArenaAugmentsSorted.filter { aug in
+        let filtered = appState.staticData.mayhemAugmentsSorted.filter { aug in
             if let r = augmentRarityFilter, aug.rarity != r { return false }
             if !augmentSearch.isEmpty {
                 return aug.name.localizedCaseInsensitiveContains(augmentSearch)
@@ -482,203 +286,215 @@ public struct MetaHubView: View {
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
 
-        return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                EditorialLabel("MAYHEM AUGMENTS CODEX (\(filtered.count))", color: modeAccent)
-                rarityFilterStrip
-                Spacer()
-                searchField(placeholder: "SEARCH AUGMENTS...", text: $augmentSearch)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(AppTheme.surface)
-
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-            if let selId = inspectedAugmentId, let aug = appState.staticData.augmentsById[selId] {
-                let rColor = AppTheme.color(for: aug.rarity)
-                let pStat = personalByAug[selId]
-                HStack(alignment: .top, spacing: 12) {
-                    MetaRemoteIcon(url: aug.iconURL, size: 44, borderColor: rColor, fallbackText: "AU")
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text(aug.name.uppercased())
-                                .font(.system(size: 14, weight: .black))
-                                .foregroundStyle(AppTheme.inkPrimary)
-                            EditorialTag(aug.rarity.rawValue, color: rColor)
-                            if let pStat {
-                                EditorialMetricPill(
-                                    label: "YOUR WR",
-                                    value: String(format: "%.0f%% (%dG)", pStat.winRate, pStat.games),
-                                    valueColor: pStat.winRate >= 50 ? modeAccent : AppTheme.crimson
-                                )
-                            }
+        let best = personalByAug.values.filter { $0.games >= 5 }.sorted { ($0.winRate, Double($0.games), $1.augmentId) > ($1.winRate, Double($1.games), $0.augmentId) }.prefix(3)
+        return ArchivePage(spacing: 22) {
+            if !best.isEmpty, augmentSearch.isEmpty, augmentRarityFilter == nil {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("The three that win you the most", size: 20)
+                    EvenGrid(minimum: 210, spacing: 18) {
+                        ForEach(Array(best.enumerated()), id: \.element.id) { i, stat in
+                            AugmentCard(augment: appState.staticData.augmentsById[stat.augmentId], figure: String(format: "%.0f%% won", stat.winRate), figureNote: "in \(stat.games) of your games", color: stat.winRate >= 50 ? AppTheme.win : AppTheme.loss, isLit: i == 0)
                         }
-                        Text(aug.description.isEmpty ? "No description available." : aug.description)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    }
-                    Spacer()
-                    Button {
-                        inspectedAugmentId = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .buttonStyle(EditorialOutlineButtonStyle())
-                    .accessibilityLabel("Close Augment Details")
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .background(AppTheme.panel)
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-            }
-
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 250, maximum: 340), spacing: 10)], spacing: 10) {
-                    ForEach(filtered.prefix(160)) { aug in
-                        let rColor = AppTheme.color(for: aug.rarity)
-                        let pStat = personalByAug[aug.id]
-                        let isSel = inspectedAugmentId == aug.id
-                        Button {
-                            inspectedAugmentId = isSel ? nil : aug.id
-                        } label: {
-                            HStack(alignment: .top, spacing: 10) {
-                                MetaRemoteIcon(url: aug.iconURL, size: 36, borderColor: rColor, fallbackText: "AU")
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(aug.name)
-                                            .font(.system(size: 12, weight: .bold))
-                                            .foregroundStyle(AppTheme.inkPrimary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        EditorialTag(aug.rarity.rawValue, color: rColor)
-                                    }
-                                    if !aug.description.isEmpty {
-                                        Text(aug.description)
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(AppTheme.inkSecondary)
-                                            .lineLimit(2)
-                                    }
-                                    if let pStat {
-                                        Text(String(format: "Your record: %.0f%% WR (%dG)", pStat.winRate, pStat.games))
-                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(pStat.winRate >= 50 ? modeAccent : AppTheme.crimson)
-                                    }
-                                }
-                            }
-                            .padding(10)
-                            .background(isSel ? rColor.opacity(0.12) : AppTheme.panel)
-                            .overlay(Rectangle().strokeBorder(isSel ? rColor : AppTheme.hairline, lineWidth: isSel ? 1.5 : 1))
-                            .aceternityCanvasReveal(color: rColor)
-                            .reactBitsPixelCard(color: rColor, active: aug.rarity != .silver)
-                            .infernoPrismaticShimmer(active: aug.rarity == .prismatic && isSel)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
-                .padding(18)
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                FilterLine(hint: "Search augments", search: $augmentSearch, title: "Every augment") {
+                    SkinTabs([nil, AugmentRarity.prismatic, .gold, .silver], selection: $augmentRarityFilter, padding: 10) { $0?.rawValue ?? "All" }
+                }
+                if appState.staticData.mayhemAugmentsSorted.isEmpty {
+                    NothingFound(title: "The augments are not here yet", hint: "Prismatic reads them from the game files once per patch.", action: (appState.isRefreshingStaticData ? "Loading" : "Load them", { Task { await appState.refreshStaticData(force: true) } }))
+                } else if filtered.isEmpty {
+                    NothingFound(title: "No such augment", hint: "Clear the search to see all of them.", action: ("Show every augment", { augmentSearch = ""; augmentRarityFilter = nil }))
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 312), spacing: 14, alignment: .top)], spacing: 14) {
+                        ForEach(filtered.prefix(shownAugments)) { aug in
+                            let mine = personalByAug[aug.id]
+                            AugmentNote(id: aug.id, value: mine.map { String(format: "%.0f%% won", $0.winRate) } ?? "", note: mine.map { "\(aug.rarity.rawValue), yours in \($0.games) \($0.games == 1 ? "game" : "games")" } ?? "", color: (mine?.winRate ?? 50) >= 50 ? AppTheme.win : AppTheme.loss)
+                        }
+                    }
+                    if filtered.count > shownAugments {
+                        Button("Show \(min(45, filtered.count - shownAugments)) more of \(filtered.count)") { withAnimation(AppTheme.skin.arrive) { shownAugments += 45 } }.buttonStyle(EditorialOutlineButtonStyle()).controlSize(.large).frame(maxWidth: .infinity)
+                    }
+                }
             }
         }
     }
 
-    private var rarityFilterStrip: some View {
-        HStack(spacing: 0) {
-            rarityFilterButton(rarity: nil, title: "ALL")
-            rarityFilterButton(rarity: .prismatic, title: "PRISMATIC")
-            rarityFilterButton(rarity: .gold, title: "GOLD")
-            rarityFilterButton(rarity: .silver, title: "SILVER")
+    // MARK: - Sub-Tab 3: ARAM Balance Modifiers Explorer
+
+    private func buildBalanceExplorerRows() -> [BalanceExplorerRow] {
+        var rows: [BalanceExplorerRow] = []
+        let balanceMap = appState.staticData.aramBalanceById
+        rows.reserveCapacity(balanceMap.count)
+
+        for (champId, mod) in balanceMap {
+            let pills = mod.pills
+            guard !pills.isEmpty else { continue }
+
+            let champ = appState.staticData.championsById[champId]
+                ?? ChampionSummary(id: champId, name: mod.championName, alias: "", squarePortraitPath: nil, roles: nil)
+
+            let dmgDealtScore = (mod.damageDealt - 1.0) * 100.0
+            let dmgTakenScore = (1.0 - mod.damageTaken) * 100.0
+            let healScore = ((mod.healing ?? 1.0) - 1.0) * 60.0
+            let shieldScore = ((mod.shielding ?? 1.0) - 1.0) * 60.0
+            let ahScore = (mod.abilityHaste ?? 0.0) * 0.5
+            let tenacityScore = ((mod.tenacity ?? 1.0) - 1.0) * 50.0
+            let asScore = ((mod.attackSpeed ?? 1.0) - 1.0) * 50.0
+            let energyScore = ((mod.energyRegen ?? 1.0) - 1.0) * 50.0
+            let netScore = dmgDealtScore + dmgTakenScore + healScore + shieldScore + ahScore + tenacityScore + asScore + energyScore
+
+            let hasBuff = pills.contains(where: \.isBuff)
+            let hasNerf = pills.contains(where: { !$0.isBuff })
+
+            rows.append(BalanceExplorerRow(
+                champion: champ,
+                modifier: mod,
+                pills: pills,
+                netScore: netScore,
+                hasBuff: hasBuff,
+                hasNerf: hasNerf
+            ))
         }
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
+        return rows
     }
 
-    private func rarityFilterButton(rarity: AugmentRarity?, title: String) -> some View {
-        let active = augmentRarityFilter == rarity
-        let accent = rarity.map { AppTheme.color(for: $0) } ?? modeAccent
-        return Button {
-            augmentRarityFilter = rarity
+    private func matchesBalanceStatFilter(_ row: BalanceExplorerRow) -> Bool {
+        switch balanceStatFilter {
+        case .all:
+            return true
+        case .dmgDealt:
+            return abs(row.modifier.damageDealt - 1.0) > 0.001
+        case .dmgTaken:
+            return abs(row.modifier.damageTaken - 1.0) > 0.001
+        case .abilityHaste:
+            return abs(row.modifier.abilityHaste ?? 0) > 0.1
+        case .tenacity:
+            return abs((row.modifier.tenacity ?? 1.0) - 1.0) > 0.001
+        case .healing:
+            return abs((row.modifier.healing ?? 1.0) - 1.0) > 0.001
+        case .shielding:
+            return abs((row.modifier.shielding ?? 1.0) - 1.0) > 0.001
+        }
+    }
+
+    private var balanceExplorerView: some View {
+        let allRows = cachedBalanceRows
+        let buffedCount = allRows.filter(\.isNetBuffed).count
+        let nerfedCount = allRows.filter(\.isNetNerfed).count
+
+        let filtered = allRows.filter { row in
+            switch balanceSentiment {
+            case .all: break
+            case .buffed: guard row.isNetBuffed else { return false }
+            case .nerfed: guard row.isNetNerfed else { return false }
+            case .mixed: guard row.isMixed else { return false }
+            }
+            guard matchesBalanceStatFilter(row) else { return false }
+            if !balanceSearch.isEmpty {
+                let matchesName = row.champion.name.localizedCaseInsensitiveContains(balanceSearch)
+                    || row.champion.alias.localizedCaseInsensitiveContains(balanceSearch)
+                guard matchesName else { return false }
+            }
+            return true
+        }.sorted { lhs, rhs in
+            switch balanceSort {
+            case .biggestBuff:
+                if abs(lhs.netScore - rhs.netScore) > 0.01 { return lhs.netScore > rhs.netScore }
+                return lhs.champion.name < rhs.champion.name
+            case .biggestNerf:
+                if abs(lhs.netScore - rhs.netScore) > 0.01 { return lhs.netScore < rhs.netScore }
+                return lhs.champion.name < rhs.champion.name
+            case .dmgDealt:
+                if abs(lhs.modifier.damageDealt - rhs.modifier.damageDealt) > 0.001 {
+                    return lhs.modifier.damageDealt > rhs.modifier.damageDealt
+                }
+                return lhs.netScore > rhs.netScore
+            case .dmgTaken:
+                if abs(lhs.modifier.damageTaken - rhs.modifier.damageTaken) > 0.001 {
+                    return lhs.modifier.damageTaken < rhs.modifier.damageTaken
+                }
+                return lhs.netScore > rhs.netScore
+            case .alphabetical:
+                return lhs.champion.name.localizedCaseInsensitiveCompare(rhs.champion.name) == .orderedAscending
+            }
+        }
+
+        let ends = balanceSearch.isEmpty ? Array(allRows.sorted { $0.netScore > $1.netScore }.prefix(3)) + Array(allRows.sorted { $0.netScore < $1.netScore }.prefix(3)) : []
+        return ArchivePage(spacing: 20) {
+            if allRows.isEmpty {
+                EmptyStage("No changes loaded yet", message: "On the Howling Abyss most champions deal or take a little more or less damage. Prismatic reads the current numbers from the League wiki.") {
+                    Button(appState.isRefreshingStaticData ? "Loading" : "Load the changes") { Task { await appState.refreshStaticData(force: true) } }.buttonStyle(EditorialPrimaryButtonStyle()).disabled(appState.isRefreshingStaticData)
+                }
+            } else {
+                if ends.count == 6, balanceStatFilter == .all, balanceSentiment == .all {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            SkinHeading("Helped and held back the most", size: 20)
+                            Text("\(buffedCount) buffed, \(nerfedCount) nerfed on the Howling Abyss").font(AppTheme.font(14)).foregroundStyle(AppTheme.inkSecondary)
+                        }
+                        ChampWall(width: 168) {
+                            ForEach(Array(ends.enumerated()), id: \.element.id) { i, row in
+                                let pill = row.pills.max { Self.weight($0) < Self.weight($1) }
+                                ChampCard(champion: row.champion, top: pill?.valueText ?? "", name: row.champion.name, note: pill.map(Self.words) ?? "", color: i < 3 ? AppTheme.win : AppTheme.loss, isLit: i == 0, seed: row.id) { open(row.id, from: .balance) }
+                            }
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    FilterLine(hint: "Search champions", search: $balanceSearch) {
+                        SkinTabs(BalanceSentimentFilter.allCases, selection: $balanceSentiment, padding: 10) { $0.rawValue }
+                        SkinTabs(BalanceStatFilter.allCases, selection: $balanceStatFilter, padding: 8, folds: true) { $0.rawValue }
+                        balanceSortStrip
+                    }
+                    if filtered.isEmpty {
+                        NothingFound(title: "No such champion", hint: "Nobody is changed in this way.", action: ("Show everybody", { balanceSearch = ""; balanceSentiment = .all; balanceStatFilter = .all }))
+                    } else {
+                        ListSheet {
+                            ForEach(filtered) { row in
+                                ListRow(
+                                    face: .champion(row.champion, nil), title: row.champion.name,
+                                    tags: appState.champSelectSession?.localPlayer?.championId == row.id ? [("You hold this one", AppTheme.accent)] : [],
+                                    note: (row.champion.roles ?? []).map(AppTheme.sentenceCase).joined(separator: ", "),
+                                    cells: Self.columns.map { column in
+                                        let pill = row.pills.first { $0.id == column.id }
+                                        return RowCell(pill?.valueText ?? "", pill == nil ? "" : column.name, pill?.isBuff == true ? AppTheme.win : AppTheme.loss, width: column.width)
+                                    },
+                                    mark: row.isNetBuffed ? AppTheme.win : (row.isNetNerfed ? AppTheme.loss : AppTheme.info)
+                                ) { open(row.id, from: .balance) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static let columns: [(id: String, name: String, width: CGFloat)] = [("dmg_dealt", "damage dealt", 92), ("dmg_taken", "damage taken", 92), ("healing", "healing", 66), ("shielding", "shielding", 70), ("ah", "ability haste", 88), ("tenacity", "tenacity", 68), ("as", "attack speed", 90), ("energy", "energy", 60)]
+
+    private static func words(_ pill: AramBalanceModifier.Pill) -> String { columns.first { $0.id == pill.id }?.name ?? pill.label.lowercased() }
+
+    private static func weight(_ pill: AramBalanceModifier.Pill) -> Double {
+        (Double(pill.valueText.filter { $0.isNumber || $0 == "." }) ?? 0) * (pill.id.hasPrefix("dmg") ? 2 : 1)
+    }
+
+    private var balanceSortStrip: some View {
+        Menu {
+            Picker("Sort by", selection: $balanceSort) { ForEach(BalanceSortOrder.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline)
         } label: {
-            Text(title)
-                .font(.system(size: 9, weight: .black, design: .monospaced))
-                .foregroundStyle(active ? AppTheme.canvas : (rarity.map { AppTheme.color(for: $0) } ?? AppTheme.inkSecondary))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(active ? accent : AppTheme.panel)
+            SkinMenuLabel(text: balanceSort.rawValue)
         }
-        .buttonStyle(.plain)
+        .skinMenu()
+        .help("Sorts the list")
     }
 
     // MARK: - Helpers
-
-    private func searchField(placeholder: String, text: Binding<String>) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.caption2)
-                .foregroundStyle(AppTheme.inkMuted)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            if !text.wrappedValue.isEmpty {
-                Button {
-                    text.wrappedValue = ""
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(AppTheme.inkMuted)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .frame(maxWidth: 210)
-        .background(AppTheme.panel)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-    }
 
     private func formatCompactGames(_ games: Int) -> String {
         if games >= 1000 {
             return String(format: "%.1fk", Double(games) / 1000.0)
         }
         return "\(games)"
-    }
-}
-
-// MARK: - Shared Memory-Cached Remote Icon Component (Items, Spells, Augments)
-
-public struct MetaRemoteIcon: View {
-    let url: URL?
-    let size: CGFloat
-    let borderColor: Color
-    let fallbackText: String
-
-    public init(url: URL?, size: CGFloat = 36, borderColor: Color = AppTheme.hairlineStrong, fallbackText: String = "?") {
-        self.url = url
-        self.size = size
-        self.borderColor = borderColor
-        self.fallbackText = fallbackText
-    }
-
-    public var body: some View {
-        CachedRemoteImage(url: url) {
-            placeholder
-        }
-        .frame(width: size, height: size)
-        .background(AppTheme.surface)
-        .clipped()
-        .overlay(
-            Rectangle()
-                .strokeBorder(borderColor, lineWidth: 1)
-        )
-    }
-
-    private var placeholder: some View {
-        ZStack {
-            AppTheme.surface
-            Text(String(fallbackText.prefix(2)).uppercased())
-                .font(.system(size: max(size * 0.28, 8), weight: .bold, design: .monospaced))
-                .foregroundStyle(AppTheme.inkMuted)
-        }
     }
 }

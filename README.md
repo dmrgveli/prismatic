@@ -13,6 +13,15 @@ Prismatic connects directly to the local League Client API (LCU) and Riot's regi
 
 ## Features
 
+### Six Themes From League's Own World
+Each one changes the layout, the material, the lettering, the champion art, the page transitions and the moving scenery of every tab, sheet and panel. Choose in `Settings > Theme`.
+- **In Game:** the match HUD. Pages are abilities, maps sit on the minimap, your last loss is a death screen.
+- **Stained Glass:** champions as cathedral windows. A loss cracks the pane.
+- **Arcana:** your matches dealt as a tarot spread on a cloth.
+- **Bounty Board:** wanted posters nailed to a wall in Bilgewater.
+- **Mayhem:** torn photocopies, tape and marker.
+- **Loading Screen:** champions side by side, each as tall as your win rate.
+
 ### MacBook Notch Dynamic Island & Mini Champ Select HUD
 - **Hardware Notch Integration:** Sits flush inside the MacBook notch. Shows a minimal live queue timer on the right edge while in matchmaking, compact Accept / Decline controls on Ready Check, and a zero-scroll champion portrait grid for 1-click bench swaps during Champ Select. Automatically hides once you load into a match.
 - **Always-on-Top Mini HUD:** Compact floating Champ Select panel showing ARAM balance modifiers, OP.GG tier badges, and uncompleted Challenge / Target Title indicators across your dealt cards and shared bench.

@@ -4,7 +4,6 @@ import SwiftUI
 
 public struct OPGGAramChampionDetailView: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.modeAccent) private var modeAccent
 
     let championId: Int
     let isMayhemMode: Bool
@@ -14,7 +13,6 @@ public struct OPGGAramChampionDetailView: View {
     @State private var aramDetail: OPGGAramChampionDetail? = nil
     @State private var mayhemDetail: OPGGAramMayhemDetail? = nil
     @State private var isLoading: Bool = true
-    @State private var inspectedAugmentId: Int? = nil
 
     public init(
         championId: Int,
@@ -29,379 +27,114 @@ public struct OPGGAramChampionDetailView: View {
     }
 
     public var body: some View {
-        let localSummary = appState.staticData.championsById[championId]
-        let mayhemRow = appState.opggMayhemById[championId]
-        let classicRow = appState.opggAramById[championId]
-        let champName = localSummary?.name ?? mayhemRow?.name ?? "Champion #\(championId)"
-        let tier = isMayhemMode ? (mayhemRow?.tier ?? classicRow?.tier ?? 3) : (classicRow?.tier ?? 3)
-        let rank = isMayhemMode ? (mayhemRow?.rank ?? classicRow?.rank ?? 0) : (classicRow?.rank ?? 0)
-        let tierColor = AppTheme.color(forOPGGTier: tier, accent: modeAccent)
-
-        let badges: [(String, Color)] = {
-            var b: [(String, Color)] = []
-            b.append((OPGGMetaService.tierLabel(for: tier), tierColor))
-            if rank > 0 { b.append(("Rank #\(rank)", AppTheme.inkPrimary)) }
-            if let wr = classicRow?.winRate {
-                let pct = wr * 100.0
-                b.append((String(format: "%.1f%% ARAM WR", pct), pct >= 50 ? modeAccent : AppTheme.crimson))
-            }
-            if let bal = appState.staticData.balance(for: championId), let pill = bal.pills.first {
-                b.append(("\(pill.valueText) \(pill.label)", pill.isBuff ? AppTheme.cyan : AppTheme.crimson))
-            }
-            return b
-        }()
-
-        let content = VStack(alignment: .leading, spacing: 16) {
-            if !embedded {
-                HextechSplashHeroBanner(
-                    champion: localSummary,
-                    title: champName,
-                    badges: badges,
-                    subtitle: (localSummary?.roles ?? []).joined(separator: " · ") + (classicRow.map { " · \($0.play.formatted()) OP.GG Games" } ?? ""),
-                    height: 150
-                ) {
-                    if let onBack {
-                        Button("All Champions") { onBack() }
-                            .buttonStyle(EditorialOutlineButtonStyle())
-                    }
+        Group {
+            if embedded {
+                VStack(alignment: .leading, spacing: 18) { content }
+            } else {
+                ArchivePage(spacing: 20) {
+                    banner
+                    content
                 }
             }
+        }
+        .task(id: "\(championId)-\(isMayhemMode)") { await load() }
+    }
 
-            if isLoading {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    EditorialLabel("LOADING OP.GG BUILDS & AUGMENTS FOR \(champName.uppercased())...", color: modeAccent)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .editorialPanel()
+    private var name: String { appState.staticData.championsById[championId]?.name ?? appState.opggMayhemById[championId]?.name ?? "Unknown champion" }
+
+    private func load() async {
+        isLoading = true
+        async let aramTask = appState.loadOPGGAramDetail(championId: championId)
+        async let mayhemTask = appState.loadOPGGAramMayhemDetail(championId: championId)
+        let (a, m) = await (aramTask, mayhemTask)
+        guard !Task.isCancelled else { return }
+        withAnimation(AppTheme.skin.arrive) {
+            aramDetail = a
+            mayhemDetail = m
+            isLoading = false
+        }
+    }
+
+    private var banner: some View {
+        let champion = appState.staticData.championsById[championId], classic = appState.opggAramById[championId], mayhem = appState.opggMayhemById[championId]
+        let tier = (isMayhemMode ? mayhem?.tier : nil) ?? classic?.tier, rank = (isMayhemMode ? mayhem?.rank : nil) ?? classic?.rank ?? 0
+        let mine = appState.cachedChampionStatsById[championId]
+        return HeroBanner(champion: champion, title: name, height: 250) {
+            let place = [(champion?.roles ?? []).map { $0.lowercased() }.joined(separator: ", "), rank > 0 ? "number \(rank) on the \(isMayhemMode ? "Mayhem" : "ARAM") tier list" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+            Text(place.prefix(1).uppercased() + place.dropFirst())
+                .font(AppTheme.font(16)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1)
+            BannerFigures {
+                if let tier { BannerFigure(MetaPick.title(tier: tier), "on this patch", AppTheme.color(forOPGGTier: tier)) }
+                if let classic { BannerFigure(String(format: "%.1f%%", classic.winRate * 100), "won in \(classic.play.formatted()) games", classic.winRate >= 0.5 ? AppTheme.win : AppTheme.loss) }
+                if let mine, mine.games > 0 { BannerFigure(String(format: "%.0f%%", mine.winRate), "won by you in \(mine.games) \(mine.games == 1 ? "game" : "games")", mine.winRate >= 50 ? AppTheme.win : AppTheme.loss) }
             }
+            if let onBack { Button("Every champion", action: onBack).buttonStyle(EditorialOutlineButtonStyle()).padding(.top, 2) }
+        }
+    }
 
-            // 1) Recommended OP.GG ARAM: Mayhem Augments
-            if let mayhemDetail, !mayhemDetail.augments.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        EditorialLabel("OP.GG Recommended ARAM: Mayhem Augments (\(mayhemDetail.augments.count))", color: modeAccent)
-                        Spacer()
-                        if !mayhemDetail.patch.isEmpty {
-                            EditorialTag("PATCH \(mayhemDetail.patch)", color: AppTheme.cyan)
-                        }
-                    }
-
-                    if let selId = inspectedAugmentId,
-                       let selPick = mayhemDetail.augments.first(where: { $0.augmentId == selId }) {
-                        let localAug = appState.staticData.augmentsById[selId]
-                        let rColor = localAug.map { AppTheme.color(for: $0.rarity) } ?? modeAccent
-                        HStack(alignment: .top, spacing: 12) {
-                            MetaRemoteIcon(url: selPick.iconURL ?? localAug?.iconURL, size: 42, borderColor: rColor, fallbackText: "AU")
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 8) {
-                                    Text(selPick.name.uppercased())
-                                        .font(.system(size: 13, weight: .black))
-                                        .foregroundStyle(AppTheme.inkPrimary)
-                                    EditorialTag("TIER \(selPick.tierBadge)", color: selPick.tierBadge == "S" ? modeAccent : AppTheme.riftGold, filled: selPick.tierBadge == "S")
-                                    if let r = localAug?.rarity {
-                                        EditorialTag(r.rawValue, color: rColor)
-                                    }
-                                }
-                                if let desc = localAug?.description, !desc.isEmpty {
-                                    Text(desc)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(AppTheme.inkSecondary)
-                                }
-                            }
-                            Spacer()
-                            Button("×") { inspectedAugmentId = nil }
-                                .buttonStyle(EditorialOutlineButtonStyle())
-                        }
-                        .padding(12)
-                        .editorialPanel(background: AppTheme.surface, border: rColor.opacity(0.75))
-                    }
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 320), spacing: 10)], spacing: 10) {
-                        ForEach(mayhemDetail.augments) { pick in
-                            let localAug = appState.staticData.augmentsById[pick.augmentId]
-                            let rColor = localAug.map { AppTheme.color(for: $0.rarity) } ?? (pick.tierBadge == "S" ? modeAccent : AppTheme.riftGold)
-                            let isSel = inspectedAugmentId == pick.augmentId
-                            Button {
-                                inspectedAugmentId = isSel ? nil : pick.augmentId
-                            } label: {
-                                HStack(spacing: 10) {
-                                    MetaRemoteIcon(url: pick.iconURL ?? localAug?.iconURL, size: 36, borderColor: rColor, fallbackText: "AU")
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pick.name)
-                                            .font(.system(size: 12, weight: .bold))
-                                            .foregroundStyle(AppTheme.inkPrimary)
-                                            .lineLimit(1)
-                                        if let desc = localAug?.description, !desc.isEmpty {
-                                            Text(desc)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(AppTheme.inkSecondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer(minLength: 4)
-                                    EditorialTag(pick.tierBadge, color: pick.tierBadge == "S" ? modeAccent : AppTheme.riftGold, filled: pick.tierBadge == "S")
-                                }
-                                .padding(10)
-                                .background(isSel ? rColor.opacity(0.14) : AppTheme.surface)
-                                .overlay(Rectangle().strokeBorder(isSel ? rColor : AppTheme.hairline, lineWidth: isSel ? 1.5 : 1))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
+    @ViewBuilder private var content: some View {
+        if isLoading || (aramDetail == nil && mayhemDetail == nil) {
+            MetaWaiting(name: name, isLoading: isLoading) { Task { await load() } }
+        }
+        if let picks = mayhemDetail?.augments, !picks.isEmpty {
+            // A full row of cards: the best tier, made up to three with the next ones.
+            let top = Array(picks.filter { $0.tierBadge == "S" }.prefix(4)), first = top.count < 3 ? top + picks.filter { $0.tierBadge != "S" }.prefix(3 - top.count) : top, rest = picks.filter { pick in !first.contains { $0.id == pick.id } }
+            VStack(alignment: .leading, spacing: 12) {
+                SkinHeading("Augments worth taking", size: 20)
+                EvenGrid(minimum: 220, spacing: 16) {
+                    ForEach(Array(first.enumerated()), id: \.element.id) { i, pick in
+                        AugmentCard(augment: appState.staticData.augmentsById[pick.augmentId], name: pick.name, iconURL: pick.iconURL, badge: "\(pick.tierBadge) tier", isLit: i == 0)
                     }
                 }
-                .padding(16)
-                .editorialPanel()
-            }
-
-            // 2) Core Item Builds + Boots + Summoner Spells
-            buildsAndSpellsPanel
-
-            // 2b) Last 5 Patch Trends & Win Rate by Match Duration (OP.GG)
-            if let d = aramDetail, (!d.patchTrends.isEmpty || !d.gameLengthWinRates.isEmpty) {
-                OPGGTrendsAndDurationPanel(
-                    trends: d.patchTrends,
-                    gameLengths: d.gameLengthWinRates,
-                    accent: modeAccent
-                )
-            }
-
-            // 3) ARAM Balance Modifiers (Wiki / CommunityDragon)
-            if let bal = appState.staticData.balance(for: championId), !bal.pills.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    EditorialLabel("Howling Abyss Balance Modifiers", color: AppTheme.cyan)
-                    HStack(spacing: 8) {
-                        ForEach(bal.pills) { pill in
-                            EditorialMetricPill(
-                                label: pill.label,
-                                value: pill.valueText,
-                                valueColor: pill.isBuff ? modeAccent : AppTheme.crimson
+                if !rest.isEmpty {
+                    ListSheet {
+                        ForEach(rest) { pick in
+                            let known = appState.staticData.augmentsById[pick.augmentId]
+                            ListRow(
+                                face: .badge(pick.iconURL ?? known?.iconURL, SkinBadgeColor.fill(known?.rarity)), title: known?.title ?? pick.name, tags: known.map { [($0.rarity.rawValue, AppTheme.color(for: $0.rarity))] } ?? [], note: known?.description ?? "",
+                                cells: [RowCell(pick.tierBadge, "tier", ["S", "A"].contains(pick.tierBadge) ? AppTheme.win : AppTheme.inkPrimary, width: 54)]
                             )
                         }
-                        Spacer()
                     }
-                }
-                .padding(14)
-                .editorialPanel()
-            }
-
-            // 4) Toughest ARAM Matchups / Counters (OP.GG Classic ARAM JSON)
-            if let counters = aramDetail?.counters, !counters.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    EditorialLabel("Toughest ARAM Opponents (OP.GG)", color: AppTheme.crimson)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 10)], spacing: 10) {
-                        ForEach(counters, id: \.championId) { c in
-                            let enemy = appState.staticData.championsById[c.championId]
-                            let wrPct = c.winRate * 100.0
-                            HStack(spacing: 10) {
-                                ChampionAvatarView(champion: enemy, size: 34, borderColor: wrPct < 48 ? AppTheme.crimson : AppTheme.hairlineStrong)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(enemy?.name ?? "#\(c.championId)")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(AppTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Text("\(c.play.formatted()) games")
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(AppTheme.inkMuted)
-                                }
-                                Spacer()
-                                Text(String(format: "%.1f%%", wrPct))
-                                    .font(.system(size: 12.5, weight: .black, design: .monospaced))
-                                    .foregroundStyle(wrPct >= 50 ? modeAccent : AppTheme.crimson)
-                            }
-                            .padding(10)
-                            .editorialPanel(background: AppTheme.surface, border: AppTheme.hairline)
-                        }
-                    }
-                }
-                .padding(14)
-                .editorialPanel()
-            }
-        }
-
-        return Group {
-            if embedded {
-                content
-            } else {
-                ScrollView {
-                    content.padding(18)
                 }
             }
         }
-        .task(id: "\(championId)-\(isMayhemMode)") {
-            isLoading = true
-            inspectedAugmentId = nil
-            async let aramTask = appState.loadOPGGAramDetail(championId: championId)
-            async let mayhemTask = appState.loadOPGGAramMayhemDetail(championId: championId)
-            let (a, m) = await (aramTask, mayhemTask)
-            self.aramDetail = a
-            self.mayhemDetail = m
-            self.isLoading = false
+        builds
+        if let d = aramDetail { WinCharts(trends: d.patchTrends, lengths: d.gameLengthWinRates) }
+        if let changes = appState.staticData.balance(for: championId)?.pills, !changes.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                SkinHeading("Changed on the Howling Abyss", size: 17)
+                FigureStrip(minimum: 150) {
+                    ForEach(changes) { FigureCell(label: $0.label.replacingOccurrences(of: "DMG", with: "Damage"), value: $0.valueText, note: $0.isBuff ? "helps" : "holds back", color: $0.isBuff ? AppTheme.win : AppTheme.loss) }
+                }
+            }
+        }
+        if let counters = aramDetail?.counters {
+            FaceShelf(title: "Hardest opponents", hint: "How often \(name) wins against them", faces: counters.map { .init(id: $0.championId, value: String(format: "%.1f%%", $0.winRate * 100), note: "\($0.play.formatted()) games", color: $0.winRate >= 0.5 ? AppTheme.win : AppTheme.loss) })
         }
     }
 
-    @ViewBuilder
-    private var buildsAndSpellsPanel: some View {
-        let hasMayhemBuilds = isMayhemMode && !(mayhemDetail?.coreItemBuilds.isEmpty ?? true)
-        let hasClassicBuilds = !(aramDetail?.coreItemBuilds.isEmpty ?? true)
-
-        if hasMayhemBuilds || hasClassicBuilds {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 16) {
-                    coreBuildsColumn(useMayhem: hasMayhemBuilds)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                    bootsAndSpellsColumn
-                        .frame(width: 240, alignment: .leading)
-                }
-                VStack(alignment: .leading, spacing: 14) {
-                    coreBuildsColumn(useMayhem: hasMayhemBuilds)
-                    Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                    bootsAndSpellsColumn
-                }
-            }
-            .padding(16)
-            .editorialPanel()
+    @ViewBuilder private var builds: some View {
+        let mayhem = isMayhemMode ? (mayhemDetail?.coreItemBuilds ?? []) : [], classic = aramDetail?.coreItemBuilds ?? []
+        let lines = mayhem.isEmpty
+            ? classic.prefix(3).enumerated().map { BuildLine(id: $0.offset, items: $0.element.itemIds, value: String(format: "%.1f%%", $0.element.winRate * 100), note: "\($0.element.play.formatted()) games", color: $0.element.winRate >= 0.5 ? AppTheme.win : AppTheme.loss) }
+            : mayhem.prefix(3).enumerated().map { BuildLine(id: $0.offset, items: $0.element) }
+        if !lines.isEmpty {
+            let pair = aramDetail?.summonerSpells.first, own = mayhemDetail?.summonerSpells ?? []
+            BuildSheet(
+                title: mayhem.isEmpty ? "What to build" : "What to build in Mayhem", lines: lines,
+                boots: boots,
+                spells: own.isEmpty ? (pair?.spellIds ?? []) : own,
+                spellNote: pair.map { String(format: "%.0f%% take them", $0.pickRate * 100) } ?? "",
+                later: (aramDetail?.lastItems ?? []).prefix(8).map { BuildPiece(id: $0.itemId, url: OPGGMetaService.itemIconURL(itemId: $0.itemId), value: String(format: "%.1f%%", $0.winRate * 100), color: $0.winRate >= 0.5 ? AppTheme.win : AppTheme.loss) }
+            )
         }
     }
 
-    private func coreBuildsColumn(useMayhem: Bool) -> some View {
-        let lateItems = aramDetail?.lastItems ?? []
-        return VStack(alignment: .leading, spacing: 10) {
-            EditorialLabel(useMayhem ? "OP.GG ARAM: Mayhem Full Builds (Core + Late)" : "OP.GG Classic ARAM Full Builds (Core + Late)", color: modeAccent)
-            if useMayhem, let builds = mayhemDetail?.coreItemBuilds {
-                ForEach(Array(builds.prefix(3).enumerated()), id: \.offset) { idx, ids in
-                    let coreSet = Set(ids)
-                    let extras = lateItems.map(\.itemId).filter { !coreSet.contains($0) }.prefix(3)
-                    HStack(spacing: 8) {
-                        EditorialTag("#\(idx + 1)", color: idx == 0 ? modeAccent : AppTheme.inkSecondary, filled: idx == 0)
-                        ForEach(ids, id: \.self) { iid in
-                            MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: iid), size: 38, borderColor: modeAccent.opacity(0.75), fallbackText: "IT")
-                        }
-                        if !extras.isEmpty {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(AppTheme.inkMuted)
-                            ForEach(Array(extras), id: \.self) { iid in
-                                MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: iid), size: 34, borderColor: AppTheme.hairlineStrong, fallbackText: "IT")
-                            }
-                        }
-                        Spacer()
-                    }
-                    .padding(10)
-                    .editorialPanel(background: AppTheme.surface, border: AppTheme.hairline)
-                }
-            } else if let builds = aramDetail?.coreItemBuilds {
-                ForEach(Array(builds.prefix(3).enumerated()), id: \.offset) { idx, b in
-                    let coreSet = Set(b.itemIds)
-                    let extras = lateItems.map(\.itemId).filter { !coreSet.contains($0) }.prefix(3)
-                    HStack(spacing: 8) {
-                        EditorialTag("#\(idx + 1)", color: idx == 0 ? modeAccent : AppTheme.inkSecondary, filled: idx == 0)
-                        ForEach(b.itemIds, id: \.self) { iid in
-                            MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: iid), size: 38, borderColor: modeAccent.opacity(0.75), fallbackText: "IT")
-                        }
-                        if !extras.isEmpty {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(AppTheme.inkMuted)
-                            ForEach(Array(extras), id: \.self) { iid in
-                                MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: iid), size: 34, borderColor: AppTheme.hairlineStrong, fallbackText: "IT")
-                            }
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(String(format: "%.1f%% WR", b.winRate * 100.0))
-                                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(b.winRate >= 0.5 ? modeAccent : AppTheme.crimson)
-                            Text("\(b.play.formatted())G · \(String(format: "%.1f%%", b.pickRate * 100.0))")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(AppTheme.inkMuted)
-                        }
-                    }
-                    .padding(10)
-                    .editorialPanel(background: AppTheme.surface, border: AppTheme.hairline)
-                }
-            }
-
-            if !lateItems.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    EditorialLabel("4th / 5th / 6th & Situational Items")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(lateItems.prefix(8).enumerated()), id: \.offset) { _, item in
-                                VStack(spacing: 3) {
-                                    MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: item.itemId), size: 34, borderColor: AppTheme.hairlineStrong, fallbackText: "IT")
-                                    Text(String(format: "%.1f%%", item.winRate * 100.0))
-                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(item.winRate >= 0.50 ? modeAccent : AppTheme.crimson)
-                                }
-                                .padding(5)
-                                .background(AppTheme.surface)
-                                .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-                            }
-                        }
-                    }
-                }
-                .padding(.top, 4)
-            }
-        }
-    }
-
-    private var bootsAndSpellsColumn: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            let bootIds: [(Int, Double?)] = {
-                if let classicBoots = aramDetail?.boots, !classicBoots.isEmpty {
-                    return classicBoots.prefix(3).map { ($0.itemId, $0.winRate) }
-                }
-                return (mayhemDetail?.boots ?? []).prefix(3).map { ($0, nil) }
-            }()
-
-            if !bootIds.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    EditorialLabel("BOOTS")
-                    HStack(spacing: 10) {
-                        ForEach(Array(bootIds.enumerated()), id: \.offset) { _, entry in
-                            VStack(spacing: 4) {
-                                MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: entry.0), size: 38, borderColor: AppTheme.hairlineStrong, fallbackText: "BT")
-                                if let wr = entry.1 {
-                                    Text(String(format: "%.1f%%", wr * 100.0))
-                                        .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                                        .foregroundStyle(wr >= 0.5 ? modeAccent : AppTheme.crimson)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let spellIds: [Int] = {
-                if let ms = mayhemDetail?.summonerSpells, !ms.isEmpty { return ms }
-                return aramDetail?.summonerSpells.first?.spellIds ?? [4, 32]
-            }()
-
-            if !spellIds.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    EditorialLabel("SUMMONER SPELLS")
-                    HStack(spacing: 8) {
-                        ForEach(spellIds, id: \.self) { sid in
-                            MetaRemoteIcon(url: OPGGMetaService.spellIconURL(spellId: sid), size: 36, borderColor: AppTheme.hairlineStrong, fallbackText: "SP")
-                        }
-                        if let sp = aramDetail?.summonerSpells.first {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(String(format: "%.1f%% WR", sp.winRate * 100.0))
-                                    .font(.system(size: 11, weight: .black, design: .monospaced))
-                                    .foregroundStyle(modeAccent)
-                                Text(String(format: "%.0f%% PICK", sp.pickRate * 100.0))
-                                    .font(.system(size: 9.5, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkMuted)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    private var boots: [BuildPiece] {
+        let known = aramDetail?.boots ?? []
+        if known.isEmpty { return (mayhemDetail?.boots ?? []).prefix(3).map { BuildPiece(id: $0, url: OPGGMetaService.itemIconURL(itemId: $0)) } }
+        return known.prefix(3).map { BuildPiece(id: $0.itemId, url: OPGGMetaService.itemIconURL(itemId: $0.itemId), value: String(format: "%.1f%%", $0.winRate * 100), color: $0.winRate >= 0.5 ? AppTheme.win : AppTheme.loss) }
     }
 }
 
@@ -409,7 +142,6 @@ public struct OPGGAramChampionDetailView: View {
 
 public struct LiveMatchOpggCard: View {
     @Environment(AppState.self) private var appState
-    @Environment(\.modeAccent) private var modeAccent
 
     let liveGame: LiveGameSession
     @State private var activeMayhemDetail: OPGGAramMayhemDetail? = nil
@@ -435,11 +167,10 @@ public struct LiveMatchOpggCard: View {
         VStack(alignment: .leading, spacing: 16) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 16) {
-                    leftMatchupPanel(myEval: myEval, enemyEval: enemyEval)
-                        .frame(maxWidth: .infinity)
-                    rightLiveShowcasePanel
-                        .frame(maxWidth: .infinity)
+                    leftMatchupPanel(myEval: myEval, enemyEval: enemyEval).frame(minWidth: 360)
+                    rightLiveShowcasePanel.frame(minWidth: 360)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 VStack(spacing: 16) {
                     leftMatchupPanel(myEval: myEval, enemyEval: enemyEval)
                     rightLiveShowcasePanel
@@ -457,257 +188,71 @@ public struct LiveMatchOpggCard: View {
     }
 
     private func leftMatchupPanel(myEval: TeamCompEvaluation, enemyEval: TeamCompEvaluation) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                EditorialLabel("Live 5v5 Matchup (OP.GG)", color: modeAccent)
-                Spacer()
-                Text(String(format: "AD %.0f%% · AP %.0f%%", myEval.adSharePct, myEval.apSharePct))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(AppTheme.inkSecondary)
-            }
-
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(liveGame.myTeamChampionIds.prefix(5), id: \.self) { cid in
-                        rosterRow(cid: cid, isLocal: cid == liveGame.localChampionId)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if liveGame.enemyTeamChampionIds.isEmpty {
-                        Text("Waiting for enemy lineup...")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    } else {
-                        ForEach(liveGame.enemyTeamChampionIds.prefix(5), id: \.self) { cid in
-                            rosterRow(cid: cid, isLocal: false)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 13) {
+            SkinHeading("Damage of both teams", size: 16)
+            damageBar("Yours", myEval)
+            if !liveGame.enemyTeamChampionIds.isEmpty { damageBar("Theirs", enemyEval) }
+            FlowRow(spacing: 7, lineSpacing: 7) {
                 if myEval.lacks.isEmpty {
-                    EditorialTag("Balanced Composition", color: modeAccent)
+                    EditorialTag("Your team lacks nothing", color: AppTheme.win)
                 } else {
-                    ForEach(myEval.lacks, id: \.self) { lack in
-                        EditorialTag("Low \(lack)", color: AppTheme.crimson)
-                    }
-                }
-                Spacer()
-                if !liveGame.enemyTeamChampionIds.isEmpty {
-                    Text(String(format: "Enemy AD %.0f%% / AP %.0f%%", enemyEval.adSharePct, enemyEval.apSharePct))
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkMuted)
+                    ForEach(myEval.lacks, id: \.self) { EditorialTag("Low on \($0.lowercased())", color: AppTheme.loss) }
                 }
             }
         }
-        .padding(16)
-        .editorialPanel()
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .skinPlate(AppTheme.panel)
     }
 
-    private func rosterRow(cid: Int, isLocal: Bool) -> some View {
-        let champ = appState.staticData.championsById[cid]
-        let mayhem = appState.opggMayhemById[cid]
-        let classic = appState.opggAramById[cid]
-        let tierLabel = mayhem?.tierLabel ?? classic?.tierLabel
-
-        return Button {
-            appState.openMetaChampionDetail(cid)
-        } label: {
-            HStack(spacing: 9) {
-                ChampionAvatarView(champion: champ, size: 34, borderColor: isLocal ? modeAccent : AppTheme.hairlineStrong)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(champ?.name ?? "#\(cid)")
-                        .font(.system(size: 12.5, weight: isLocal ? .bold : .semibold))
-                        .foregroundStyle(isLocal ? modeAccent : AppTheme.inkPrimary)
-                        .lineLimit(1)
-                    if let tierLabel {
-                        let wrText = classic.map { String(format: " · %.1f%%", $0.winRate * 100.0) } ?? ""
-                        Text("\(tierLabel)\(wrText)")
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    }
-                }
+    private func damageBar(_ title: String, _ eval: TeamCompEvaluation) -> some View {
+        let sum = max(1, eval.adSharePct + eval.apSharePct), magic = eval.apSharePct / sum
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(AppTheme.font(14, .semibold))
                 Spacer()
+                Text("\(Int((magic * 100).rounded()))% magic, \(100 - Int((magic * 100).rounded()))% physical").font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
             }
-            .contentShape(Rectangle())
+            .foregroundStyle(AppTheme.inkPrimary)
+            SkinMeter(parts: [(magic, AppTheme.magicDamage), (1 - magic, AppTheme.physicalDamage)]).frame(height: 13)
         }
-        .buttonStyle(.plain)
     }
 
     private var rightLiveShowcasePanel: some View {
         let augs = Array((activeMayhemDetail?.augments ?? []).prefix(3))
-        let coreItems: [Int] = activeMayhemDetail?.coreItemBuilds.first
-            ?? activeAramDetail?.coreItemBuilds.first?.itemIds
-            ?? []
-
+        let coreItems: [Int] = activeMayhemDetail?.coreItemBuilds.first ?? activeAramDetail?.coreItemBuilds.first?.itemIds ?? []
         return VStack(alignment: .leading, spacing: 14) {
-            EditorialLabel("Live OP.GG Recommended Augments & Core Build", color: modeAccent)
-
+            SkinHeading("Best augments and items", size: 16)
             if augs.isEmpty && coreItems.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading OP.GG Mayhem build...")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(AppTheme.inkSecondary)
+                HStack(spacing: 9) {
+                    SkinSpinner(size: 18)
+                    Text("Asking OP.GG").font(AppTheme.font(14)).foregroundStyle(AppTheme.inkSecondary)
                 }
                 .padding(.vertical, 20)
             } else {
                 if !augs.isEmpty {
-                    HStack(spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
                         ForEach(augs) { a in
                             let local = appState.staticData.augmentsById[a.augmentId]
-                            let rColor = local.map { AppTheme.color(for: $0.rarity) } ?? modeAccent
                             VStack(spacing: 6) {
-                                MetaRemoteIcon(url: a.iconURL ?? local?.iconURL, size: 46, borderColor: rColor, fallbackText: "AU")
-                                Text(a.name)
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(AppTheme.inkPrimary)
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-                                EditorialTag("Tier \(a.tierBadge)", color: a.tierBadge == "S" ? modeAccent : AppTheme.riftGold)
+                                SkinBadge(url: a.iconURL ?? local?.iconURL, size: 52, color: SkinBadgeColor.fill(local?.rarity))
+                                Text(a.name).font(AppTheme.font(13.5, .semibold)).foregroundStyle(AppTheme.inkPrimary).multilineTextAlignment(.center).lineLimit(2)
+                                EditorialTag("Tier \(a.tierBadge)", color: a.tierBadge == "S" ? AppTheme.accent : AppTheme.gold)
                             }
                             .frame(maxWidth: .infinity)
                         }
                     }
                 }
-
                 if !coreItems.isEmpty {
-                    Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                    HStack(spacing: 12) {
-                        ForEach(coreItems.prefix(4), id: \.self) { iid in
-                            MetaRemoteIcon(url: OPGGMetaService.itemIconURL(itemId: iid), size: 44, borderColor: modeAccent.opacity(0.6), fallbackText: "IT")
-                        }
-                        Spacer()
+                    SkinRule()
+                    HStack(spacing: 10) {
+                        ForEach(coreItems.prefix(5), id: \.self) { SkinBadge(url: OPGGMetaService.itemIconURL(itemId: $0), size: 44, isLineArt: false) }
                     }
                 }
             }
         }
-        .padding(16)
-        .editorialPanel()
-    }
-}
-
-
-/// Reusable Saville-styled panel showing OP.GG Last 5 Patch Win Rate Trends & Win Rate by Match Duration.
-public struct OPGGTrendsAndDurationPanel: View {
-    let trends: [OPGGPatchTrend]
-    let gameLengths: [OPGGGameLengthWR]
-    let accent: Color
-
-    public init(trends: [OPGGPatchTrend], gameLengths: [OPGGGameLengthWR], accent: Color) {
-        self.trends = trends
-        self.gameLengths = gameLengths
-        self.accent = accent
-    }
-
-    public var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 14) {
-                if !trends.isEmpty {
-                    patchTrendsCard.frame(maxWidth: .infinity)
-                }
-                if !gameLengths.isEmpty {
-                    gameLengthCard.frame(maxWidth: .infinity)
-                }
-            }
-            VStack(spacing: 12) {
-                if !trends.isEmpty { patchTrendsCard }
-                if !gameLengths.isEmpty { gameLengthCard }
-            }
-        }
-    }
-
-    private var patchTrendsCard: some View {
-        let firstWR = trends.first?.winRate ?? 0.5
-        let lastWR = trends.last?.winRate ?? 0.5
-        let deltaPct = (lastWR - firstWR) * 100.0
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                EditorialLabel("LAST 5 PATCH WIN RATE TREND", color: accent)
-                Spacer()
-                if trends.count >= 2 {
-                    EditorialTag(
-                        String(format: "%+.1f%% OVER %d PATCHES", deltaPct, trends.count),
-                        color: deltaPct >= 0 ? accent : AppTheme.crimson
-                    )
-                }
-            }
-
-            HStack(alignment: .bottom, spacing: 8) {
-                ForEach(trends) { item in
-                    let wrPct = item.winRate * 100.0
-                    let norm = min(max((wrPct - 44.0) / 12.0, 0.12), 1.0)
-                    let barColor: Color = wrPct >= 50.5 ? accent : (wrPct < 48.5 ? AppTheme.crimson : AppTheme.inkPrimary)
-                    VStack(spacing: 4) {
-                        Text(String(format: "%.1f%%", wrPct))
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(barColor)
-                        ZStack(alignment: .bottom) {
-                            Rectangle()
-                                .fill(AppTheme.inactiveCell)
-                                .frame(height: 54)
-                            Rectangle()
-                                .fill(barColor)
-                                .frame(height: 54 * norm)
-                        }
-                        Text("v\(item.patch)")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .padding(14)
-        .editorialPanel()
-    }
-
-    private var gameLengthCard: some View {
-        let peak = gameLengths.max(by: { $0.winRate < $1.winRate })
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                EditorialLabel("WIN RATE BY MATCH DURATION", color: AppTheme.cyan)
-                Spacer()
-                if let peak {
-                    EditorialTag("PEAK: \(peak.bucketLabel) (\(String(format: "%.1f%%", peak.winRate * 100.0)))", color: AppTheme.cyan)
-                }
-            }
-
-            HStack(alignment: .bottom, spacing: 8) {
-                ForEach(gameLengths) { bucket in
-                    let wrPct = bucket.winRate * 100.0
-                    let norm = min(max((wrPct - 44.0) / 12.0, 0.12), 1.0)
-                    let isPeak = bucket.id == peak?.id
-                    let barColor: Color = isPeak ? accent : (wrPct >= 50.0 ? AppTheme.cyan : AppTheme.crimson)
-                    VStack(spacing: 4) {
-                        Text(String(format: "%.1f%%", wrPct))
-                            .font(.system(size: 10.5, weight: isPeak ? .black : .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(barColor)
-                        ZStack(alignment: .bottom) {
-                            Rectangle()
-                                .fill(AppTheme.inactiveCell)
-                                .frame(height: 54)
-                            Rectangle()
-                                .fill(barColor)
-                                .frame(height: 54 * norm)
-                        }
-                        Text(bucket.bucketLabel)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .padding(14)
-        .editorialPanel()
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .skinPlate(AppTheme.panel)
     }
 }

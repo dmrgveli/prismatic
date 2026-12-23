@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import MayhemCompanion
@@ -1148,5 +1149,442 @@ struct ParserAndLogicTests {
         let premades = PremadeSnapshot(puuids: ["p-ally-1", "p-ally-2"], summonerIds: [101, 102], names: ["Buddy", "Buddy2"])
         let targets = AutomationEngine.selectPremadeHonorTargets(ballot: ballot, premades: premades)
         #expect(targets.map(\.puuid) == ["p-ally-2"])
+    }
+
+    @Test("Builds unfiltered and queue-tagged SGP match history pagination URLs accurately")
+    func testBuildSGPPageURLQueueTags() {
+        let base = "https://euw-red.lol.sgp.pvp.net/"
+        let unfiltered = MatchArchiveService.buildSGPPageURL(
+            baseURL: base,
+            puuid: "abc-123",
+            startIndex: 200,
+            count: 100
+        )
+        #expect(unfiltered?.absoluteString == "https://euw-red.lol.sgp.pvp.net/match-history-query/v1/products/lol/player/abc-123/SUMMARY?startIndex=200&count=100")
+
+        let mayhemTagged = MatchArchiveService.buildSGPPageURL(
+            baseURL: base,
+            puuid: "abc-123",
+            startIndex: 1000,
+            count: 100,
+            queueTag: "q_2400"
+        )
+        #expect(mayhemTagged?.absoluteString == "https://euw-red.lol.sgp.pvp.net/match-history-query/v1/products/lol/player/abc-123/SUMMARY?startIndex=1000&count=100&tag=q_2400")
+    }
+
+    @Test("Evaluates ARAM: Mayhem Glicko-2 + TrueSkill 2 Ranked MMR, Wood to Mythic tiers, and Fair Meritocratic LP")
+    func testMayhemRankedEngineWoodToMythic() {
+        let champs: [Int: ChampionSummary] = [
+            107: ChampionSummary(id: 107, name: "Rengar", alias: "Rengar", squarePortraitPath: nil, roles: ["Assassin"]),
+            54: ChampionSummary(id: 54, name: "Malphite", alias: "Malphite", squarePortraitPath: nil, roles: ["Tank"])
+        ]
+
+        #expect(MayhemRankTier.tierAndDivision(forMMR: 620).tier == .wood)
+        #expect(MayhemRankTier.tierAndDivision(forMMR: 1420).tier == .gold)
+        #expect(MayhemRankTier.tierAndDivision(forMMR: 2680).tier == .mythic)
+
+        // Win streak with strong stats climbs MMR & LP cleanly; carries get high LP
+        var winStreakMatches: [ArchivedMatch] = []
+        let start = Date().addingTimeInterval(-86400 * 10)
+        for idx in 0..<18 {
+            winStreakMatches.append(
+                ArchivedMatch(
+                    gameId: Int64(9000 + idx),
+                    playedAt: start.addingTimeInterval(Double(idx) * 3600),
+                    durationSeconds: 900,
+                    queueId: 2400,
+                    gameMode: "KIWI",
+                    isMayhem: true,
+                    championId: 107,
+                    win: true,
+                    kills: 18,
+                    deaths: 4,
+                    assists: 16,
+                    damageToChampions: 46000,
+                    goldEarned: 16000,
+                    augmentIds: [1029],
+                    doubleKills: 2,
+                    tripleKills: 1,
+                    totalDamageTaken: 24000,
+                    timeCCingOthers: 20,
+                    damageToTurrets: 3500,
+                    snowballsHit: 12,
+                    skillshotsDodged: 28,
+                    killParticipation: 0.72,
+                    teamDamagePercentage: 0.34,
+                    hasRichTelemetry: true
+                )
+            )
+        }
+
+        let climbed = MayhemRankedEngine.evaluate(matches: winStreakMatches, championsById: champs, opggAramById: [:])
+        #expect(climbed.totalMayhemGames == 18)
+        #expect(climbed.wins == 18)
+        #expect(climbed.mmr > 1650)
+        #expect(climbed.tier >= .platinum)
+        #expect(climbed.carryBonusWins > 0)
+        #expect(!climbed.topLPGainers.isEmpty)
+        #expect((climbed.gradeCounts["S+"] ?? 0) + (climbed.gradeCounts["S"] ?? 0) > 0)
+        // Motivation must be purely qualitative — never expose "+LP" or "-LP" spoilers
+        #expect(!climbed.nextWinMotivation.contains("+"))
+
+        // Low-impact win vs Top-Damage ACE loss fairness check
+        let lowImpactWin = ArchivedMatch(
+            gameId: 9998,
+            playedAt: start.addingTimeInterval(19 * 3600),
+            durationSeconds: 1100,
+            queueId: 2400,
+            gameMode: "KIWI",
+            isMayhem: true,
+            championId: 54,
+            win: true,
+            kills: 1,
+            deaths: 18,
+            assists: 6,
+            damageToChampions: 8000,
+            goldEarned: 11000,
+            augmentIds: [1029],
+            killParticipation: 0.25,
+            teamDamagePercentage: 0.08,
+            hasRichTelemetry: true
+        )
+        let afterPassiveWin = MayhemRankedEngine.evaluate(
+            matches: winStreakMatches + [lowImpactWin],
+            championsById: champs,
+            opggAramById: [:]
+        )
+        let passiveLPDelta = afterPassiveWin.history.last?.lpDelta ?? 99
+        let carryLPDelta = climbed.history.last?.lpDelta ?? 0
+        #expect(passiveLPDelta <= 12)
+        #expect(carryLPDelta > passiveLPDelta)
+
+        // Top-damage ACE loss yields gentle shielded penalty (-4..-9) vs heavy deficit loss (-24..-33)
+        let topDamageLoss = ArchivedMatch(
+            gameId: 9999,
+            playedAt: start.addingTimeInterval(20 * 3600),
+            durationSeconds: 1000,
+            queueId: 2400,
+            gameMode: "KIWI",
+            isMayhem: true,
+            championId: 107,
+            win: false,
+            kills: 20,
+            deaths: 5,
+            assists: 14,
+            damageToChampions: 58000,
+            goldEarned: 17000,
+            augmentIds: [1029],
+            doubleKills: 2,
+            totalDamageTaken: 22000,
+            killParticipation: 0.80,
+            teamDamagePercentage: 0.38,
+            hasRichTelemetry: true
+        )
+        let heavyFeedLoss = ArchivedMatch(
+            gameId: 10000,
+            playedAt: start.addingTimeInterval(21 * 3600),
+            durationSeconds: 1100,
+            queueId: 2400,
+            gameMode: "KIWI",
+            isMayhem: true,
+            championId: 54,
+            win: false,
+            kills: 1,
+            deaths: 16,
+            assists: 5,
+            damageToChampions: 9000,
+            goldEarned: 11000,
+            augmentIds: [1029],
+            killParticipation: 0.22,
+            teamDamagePercentage: 0.09,
+            hasRichTelemetry: true
+        )
+
+        let afterAceLoss = MayhemRankedEngine.evaluate(
+            matches: winStreakMatches + [topDamageLoss],
+            championsById: champs,
+            opggAramById: [:]
+        )
+        let aceDelta = afterAceLoss.history.last?.lpDelta ?? -99
+        #expect(afterAceLoss.mmr < climbed.mmr)
+        #expect(aceDelta >= -9 && aceDelta < 0)
+        #expect(afterAceLoss.aceShieldedLosses == 1)
+
+        let afterFeedLoss = MayhemRankedEngine.evaluate(
+            matches: winStreakMatches + [heavyFeedLoss],
+            championsById: champs,
+            opggAramById: [:]
+        )
+        let feedDelta = afterFeedLoss.history.last?.lpDelta ?? 0
+        #expect(feedDelta < aceDelta)
+        #expect(feedDelta <= -20)
+    }
+
+    @Test("Evaluates Draft Comp Coverage and recommends bench swaps that fix team comp holes")
+    func testDraftCompCoverageAndBenchFixRecommender() {
+        let champs: [Int: ChampionSummary] = [
+            99: ChampionSummary(id: 99, name: "Lux", alias: "Lux", squarePortraitPath: nil, roles: ["mage"]),
+            101: ChampionSummary(id: 101, name: "Xerath", alias: "Xerath", squarePortraitPath: nil, roles: ["mage"]),
+            115: ChampionSummary(id: 115, name: "Ziggs", alias: "Ziggs", squarePortraitPath: nil, roles: ["mage"]),
+            161: ChampionSummary(id: 161, name: "Vel'Koz", alias: "Velkoz", squarePortraitPath: nil, roles: ["mage"]),
+            222: ChampionSummary(id: 222, name: "Jinx", alias: "Jinx", squarePortraitPath: nil, roles: ["marksman"]),
+            111: ChampionSummary(id: 111, name: "Nautilus", alias: "Nautilus", squarePortraitPath: nil, roles: ["tank", "support"]),
+            54: ChampionSummary(id: 54, name: "Malphite", alias: "Malphite", squarePortraitPath: nil, roles: ["tank", "fighter"]),
+            157: ChampionSummary(id: 157, name: "Yasuo", alias: "Yasuo", squarePortraitPath: nil, roles: ["fighter", "assassin"])
+        ]
+
+        #expect(OPGGMetaService.evaluateDraftCompCoverage(championIds: [], championsById: champs).holes.isEmpty)
+
+        // All-AP squishy team lacks frontline, AD damage, and engage
+        let allAPTeam = [99, 101, 115, 161]
+        let coverage = OPGGMetaService.evaluateDraftCompCoverage(championIds: allAPTeam, championsById: champs)
+        #expect(coverage.holes.contains(.needsFrontline))
+        #expect(coverage.holes.contains(.allAP))
+        #expect(coverage.holes.contains(.lowEngage))
+        #expect(coverage.apSharePct > 78.0)
+
+        // Bench fixes: Nautilus (tank + engage + CC) vs Jinx (AD) vs Lux-like mage (Xerath)
+        let fixes = OPGGMetaService.recommendBenchFixes(
+            myTeamChampionIds: allAPTeam,
+            localChampionId: 161,
+            benchChampionIds: [115, 222, 111],
+            championsById: champs
+        )
+        #expect(fixes.first?.championId == 111)
+        #expect(fixes.first?.isStrongFix == true)
+        #expect(fixes.first?.fixesHoles.contains(.needsFrontline) == true)
+        #expect(fixes.first?.reasonBadge.hasPrefix("FIXES COMP") == true)
+
+        let byId = OPGGMetaService.recommendBenchFixesById(
+            myTeamChampionIds: allAPTeam,
+            localChampionId: 161,
+            benchChampionIds: [115, 222, 111],
+            championsById: champs
+        )
+        #expect(byId[111]?.fixScore ?? 0 > byId[115]?.fixScore ?? 100)
+
+        // Balanced team produces zero comp holes and zero bench fix scores
+        let balancedTeam = [111, 54, 222, 99, 157]
+        let balanced = OPGGMetaService.evaluateDraftCompCoverage(championIds: balancedTeam, championsById: champs)
+        #expect(balanced.holes.isEmpty)
+        #expect(balanced.summaryLabel == "Balanced Draft")
+        let balancedFixes = OPGGMetaService.recommendBenchFixes(
+            myTeamChampionIds: balancedTeam,
+            localChampionId: 99,
+            benchChampionIds: [101],
+            championsById: champs
+        )
+        #expect(balancedFixes.first?.fixScore == 0)
+        #expect(balancedFixes.first?.isStrongFix == false)
+    }
+
+    @Test("Emits actionable Live Enemy Counter-Item advice with triggering enemy champion names")
+    func testLiveEnemyCounterItemAdvisor() {
+        let champs: [Int: ChampionSummary] = [
+            16: ChampionSummary(id: 16, name: "Soraka", alias: "Soraka", squarePortraitPath: nil, roles: ["support", "mage"]),
+            8: ChampionSummary(id: 8, name: "Vladimir", alias: "Vladimir", squarePortraitPath: nil, roles: ["mage"]),
+            99: ChampionSummary(id: 99, name: "Lux", alias: "Lux", squarePortraitPath: nil, roles: ["mage"]),
+            516: ChampionSummary(id: 516, name: "Ornn", alias: "Ornn", squarePortraitPath: nil, roles: ["tank"]),
+            31: ChampionSummary(id: 31, name: "Cho'Gath", alias: "Chogath", squarePortraitPath: nil, roles: ["tank", "mage"])
+        ]
+
+        #expect(OPGGMetaService.adviseEnemyCounters(enemyChampionIds: [], championsById: champs).isEmpty)
+
+        let advice = OPGGMetaService.adviseEnemyCounters(
+            enemyChampionIds: [16, 8, 99, 516, 31],
+            championsById: champs
+        )
+        let byKind = Dictionary(uniqueKeysWithValues: advice.map { ($0.kind, $0) })
+
+        #expect(byKind[.grievousWounds]?.triggerChampionNames.contains("Soraka") == true)
+        #expect(byKind[.grievousWounds]?.triggerChampionNames.contains("Vladimir") == true)
+        #expect(byKind[.magicResist]?.triggerChampionIds.count ?? 0 >= 2)
+        #expect(byKind[.armorPen]?.triggerChampionNames.contains("Ornn") == true)
+        #expect(byKind[.hpShred]?.triggerChampionNames.contains("Cho'Gath") == true)
+        #expect(byKind[.tenacityOrQSS]?.triggerChampionNames.contains("Ornn") == true)
+    }
+
+    @Test("Groups chronological matches into GamingSessions split by >45m gap")
+    func testSessionGroupingEngine() {
+        #expect(MatchArchiveService.computeGamingSessions([]).isEmpty)
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        // Session 1: 2 games 20m apart (1W, 1L)
+        let m1 = ArchivedMatch(
+            gameId: 1001, playedAt: base, durationSeconds: 900, queueId: 2400, gameMode: "KIWI",
+            isMayhem: true, championId: 222, win: true, kills: 10, deaths: 4, assists: 12,
+            damageToChampions: 30000, goldEarned: 14000, augmentIds: []
+        )
+        let m2 = ArchivedMatch(
+            gameId: 1002, playedAt: base.addingTimeInterval(20 * 60), durationSeconds: 1200, queueId: 2400, gameMode: "KIWI",
+            isMayhem: true, championId: 99, win: false, kills: 5, deaths: 6, assists: 15,
+            damageToChampions: 24000, goldEarned: 13000, augmentIds: []
+        )
+        // Session 2: 2 hours later (>45m gap), 1 win
+        let m3 = ArchivedMatch(
+            gameId: 1003, playedAt: base.addingTimeInterval(140 * 60), durationSeconds: 600, queueId: 2400, gameMode: "KIWI",
+            isMayhem: true, championId: 111, win: true, kills: 8, deaths: 2, assists: 18,
+            damageToChampions: 18000, goldEarned: 11000, augmentIds: []
+        )
+
+        let sessions = MatchArchiveService.computeGamingSessions([m2, m3, m1], sessionGapMinutes: 45)
+        #expect(sessions.count == 2)
+
+        // Newest-first order, with sessionIndex 1...N chronological
+        let newest = sessions[0]
+        let oldest = sessions[1]
+        #expect(newest.sessionIndex == 2)
+        #expect(newest.games == 1)
+        #expect(newest.wins == 1)
+        #expect(newest.losses == 0)
+        #expect(newest.winRate == 100.0)
+        #expect(newest.topChampionId == 111)
+        #expect(newest.avgDPM == 1800)
+
+        #expect(oldest.sessionIndex == 1)
+        #expect(oldest.games == 2)
+        #expect(oldest.wins == 1)
+        #expect(oldest.losses == 1)
+        #expect(oldest.winRate == 50.0)
+        #expect(oldest.playDurationSeconds == 2100)
+        #expect(oldest.matches.map { $0.gameId } == [1002, 1001])
+    }
+
+    @Test("Exports and non-destructively imports LocalArchiveStore JSON backups with rich telemetry upgrade")
+    @MainActor
+    func testArchiveBackupExportAndImport() async throws {
+        let fm = FileManager.default
+        let sourceDir = fm.temporaryDirectory.appendingPathComponent("prismatic-src-\(UUID().uuidString)", isDirectory: true)
+        let destDir = fm.temporaryDirectory.appendingPathComponent("prismatic-dst-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: sourceDir)
+            try? fm.removeItem(at: destDir)
+        }
+
+        let sourceStore = LocalArchiveStore(directory: sourceDir)
+        let rich101 = ArchivedMatch(
+            gameId: 101, playedAt: Date(timeIntervalSince1970: 1_700_000_000), durationSeconds: 900,
+            queueId: 2400, gameMode: "KIWI", isMayhem: true, championId: 222, win: true,
+            kills: 15, deaths: 3, assists: 12, damageToChampions: 42000, goldEarned: 15000,
+            augmentIds: [101, 202], snowballsHit: 9, hasRichTelemetry: true
+        )
+        let new102 = ArchivedMatch(
+            gameId: 102, playedAt: Date(timeIntervalSince1970: 1_700_002_000), durationSeconds: 1000,
+            queueId: 450, gameMode: "ARAM", isMayhem: false, championId: 99, win: false,
+            kills: 6, deaths: 7, assists: 20, damageToChampions: 31000, goldEarned: 13500,
+            augmentIds: [], hasRichTelemetry: true
+        )
+        sourceStore.upsert(rich101)
+        sourceStore.upsert(new102)
+        await sourceStore.flushSave()
+        let preset = ChallengePreset(name: "Test Preset", challengeIds: [101, 202], titleId: "101", bannerAccent: "1")
+        sourceStore.savePresets([preset])
+
+        let backupURL = sourceDir.appendingPathComponent("backup.json")
+        try await sourceStore.exportBackup(to: backupURL)
+        #expect(sourceStore.archiveFileSizeBytes > 0)
+
+        let destStore = LocalArchiveStore(directory: destDir)
+        let shallow101 = ArchivedMatch(
+            gameId: 101, playedAt: Date(timeIntervalSince1970: 1_700_000_000), durationSeconds: 900,
+            queueId: 2400, gameMode: "KIWI", isMayhem: true, championId: 222, win: true,
+            kills: 15, deaths: 3, assists: 12, damageToChampions: 42000, goldEarned: 15000,
+            augmentIds: [], hasRichTelemetry: false
+        )
+        let existing999 = ArchivedMatch(
+            gameId: 999, playedAt: Date(timeIntervalSince1970: 1_700_005_000), durationSeconds: 800,
+            queueId: 2400, gameMode: "KIWI", isMayhem: true, championId: 111, win: true,
+            kills: 4, deaths: 2, assists: 22, damageToChampions: 16000, goldEarned: 12000,
+            augmentIds: [], hasRichTelemetry: true
+        )
+        destStore.upsert(shallow101)
+        destStore.upsert(existing999)
+        await destStore.flushSave()
+
+        let result = try await destStore.importBackup(from: backupURL)
+        #expect(result.totalInBackup == 2)
+        #expect(result.addedMatches == 1)
+        #expect(result.upgradedMatches == 1)
+        #expect(result.totalMatchesAfter == 3)
+        #expect(result.addedPresets == 1)
+        #expect(destStore.match(gameId: 101)?.hasRichTelemetry == true)
+        #expect(destStore.match(gameId: 101)?.snowballsHit == 9)
+        #expect(destStore.match(gameId: 999) != nil)
+        #expect(destStore.presets.count == 1)
+
+        // Second import is idempotent
+        let second = try await destStore.importBackup(from: backupURL)
+        #expect(second.addedMatches == 0)
+        #expect(second.upgradedMatches == 0)
+        #expect(second.addedPresets == 0)
+
+        // Invalid backup throws ArchiveBackupError.invalidBackupFormat
+        let badData = Data("{\"corrupt\":true}".utf8)
+        await #expect(throws: ArchiveBackupError.self) {
+            try await destStore.importBackup(from: badData)
+        }
+    }
+
+    @Test("Stores and retrieves images in RemoteImageMemoryCache and hashes deterministic disk URLs")
+    func testRemoteImageCacheAndDiskKey() {
+        let testURL = URL(string: "https://example.com/prismatic-test-\(UUID().uuidString).png")!
+        let img = NSImage(size: NSSize(width: 64, height: 64))
+        RemoteImageMemoryCache.shared.store(img, for: testURL)
+        let fetched = RemoteImageMemoryCache.shared.image(for: testURL)
+        #expect(fetched != nil)
+        #expect(fetched?.size.width == 64)
+
+        let diskA = RemoteImageMemoryCache.shared.diskFileURL(for: testURL)
+        let diskB = RemoteImageMemoryCache.shared.diskFileURL(for: testURL)
+        #expect(diskA == diskB)
+        #expect(diskA.pathExtension == "png")
+        #expect(diskA.path.contains("PrismaticImageCache"))
+        #expect(!RemoteImageMemoryCache.formattedByteCount(1_048_576).isEmpty)
+    }
+
+    @Test("Parses negative Lua ARAM modifiers with comments and maps StaticDataBundle.aramBalanceById")
+    func testNegativeLuaModifiersAndBalanceById() {
+        let lua = """
+        return {
+          ["Ziggs"] = {
+            ["stats"] = {
+              ["aram"] = {
+                ["dmg_dealt"] = 0.85 -- nerfed poke
+                ["dmg_taken"] = 1.20 -- extra damage taken
+                ["ability_haste"] = -20 -- haste nerf
+              },
+            },
+          },
+        }
+        """
+        let map = CommunityDragonService.parseWikiLuaAramBalances(lua)
+        let ziggs = map["ziggs"]
+        #expect(ziggs?.damageDealt == 0.85)
+        #expect(ziggs?.damageTaken == 1.20)
+        #expect(ziggs?.abilityHaste == -20)
+
+        let bundle = StaticDataBundle(
+            championsById: [115: ChampionSummary(id: 115, name: "Ziggs", alias: "Ziggs", squarePortraitPath: nil, roles: ["mage"])],
+            championsByNameLower: ["ziggs": ChampionSummary(id: 115, name: "Ziggs", alias: "Ziggs", squarePortraitPath: nil, roles: ["mage"])],
+            aramBalancesByNameLower: map,
+            augmentsById: [:],
+            titleCatalog: [],
+            lastUpdated: Date()
+        )
+        #expect(bundle.aramBalanceById[115]?.abilityHaste == -20)
+        #expect(bundle.balance(for: 115)?.damageDealt == 0.85)
+    }
+
+    @Test("Parses WAMP messages with escaped strings and numeric payloads cleanly")
+    func testWAMPStringEscapingAndNumbers() {
+        let escapedRaw = #"[8,"OnJsonApiEvent",{"uri":"/lol-chat/v1/me","eventType":"Update","data":"hello \"world\""}]"#
+        let escapedEvent = LCUWebSocketClient.parseWAMPMessage(escapedRaw)
+        #expect(escapedEvent?.uri == "/lol-chat/v1/me")
+        let decodedStr = try? JSONDecoder().decode(String.self, from: escapedEvent?.data ?? Data())
+        #expect(decodedStr == #"hello "world""#)
+
+        let numRaw = #"[8,"OnJsonApiEvent",{"uri":"/lol-test/num","eventType":"Update","data":42}]"#
+        let numEvent = LCUWebSocketClient.parseWAMPMessage(numRaw)
+        #expect(String(data: numEvent?.data ?? Data(), encoding: .utf8) == "42")
     }
 }

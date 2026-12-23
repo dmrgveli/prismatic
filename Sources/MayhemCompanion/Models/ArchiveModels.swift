@@ -382,6 +382,7 @@ public struct RiftOverviewMetrics: Sendable {
 public struct ArenaOverviewMetrics: Sendable {
     public let totalGames: Int
     public let firstPlaces: Int
+    /// Games in the upper half of the lobby: the top 3 of six teams, the top 4 of eight.
     public let top4Count: Int
     public let avgPlacement: Double
     public let placementHistogram: [Int] // index 0 = 1st ... index 7 = 8th
@@ -630,6 +631,78 @@ public struct TeamDiffMatchSummary: Identifiable, Sendable {
     public let playedAt: Date
 
     public var id: Int64 { gameId }
+}
+
+// MARK: - Gaming Sessions, Cached Analytics & Backup Import Models
+
+public struct GamingSession: Identifiable {
+    public let id: String
+    public let sessionIndex: Int
+    public let startedAt: Date
+    public let endedAt: Date
+    public let playDurationSeconds: Int
+    public let spanSeconds: Int
+    public let matches: [ArchivedMatch]
+    public let games: Int
+    public let wins: Int
+    public let losses: Int
+    public let winRate: Double
+    public let avgDPM: Int
+    public let avgKDA: Double
+    public let topChampionId: Int?
+
+    public var durationSeconds: Int { playDurationSeconds }
+}
+
+public struct ArchiveAnalyticsSnapshot {
+    public let fingerprint: String
+    public let overview: ArchiveOverviewMetrics
+    public let sessionTilt: SessionTiltMetrics
+    public let sessions: [GamingSession]
+    public let championStats: [ChampionArchiveStat]
+    public let championStatsById: [Int: ChampionArchiveStat]
+    public let lobbyMetaChampions: [LobbyMetaChampionStat]
+    public let lobbyMetaById: [Int: LobbyMetaChampionStat]
+
+    @MainActor
+    public static let empty = ArchiveAnalyticsSnapshot(
+        fingerprint: "empty",
+        overview: ArchiveOverviewMetrics(
+            totalGames: 0, wins: 0, losses: 0, winRate: 0, avgKDA: 0, avgDeaths: 0,
+            avgDamage: 0, avgDPM: 0, avgDamagePer1kGold: 0, totalSecondsPlayed: 0,
+            currentStreak: 0, bestWinStreak: 0, worstLossStreak: 0,
+            totalPentas: 0, totalQuadras: 0, totalTriples: 0, totalDoubles: 0,
+            totalFirstBloods: 0, totalSnowballsHit: 0, totalSkillshotsDodged: 0,
+            totalCCSeconds: 0, avgKillParticipation: 0, avgTeamDamageShare: 0,
+            avgTanked: 0, avgAllySupport: 0,
+            highestDamageRecord: nil, mostKillsRecord: nil, biggestTankRecord: nil,
+            highestSupportRecord: nil, longestSpreeRecord: nil, mostSnowballsRecord: nil,
+            fastestWinSeconds: nil, longestGameSeconds: nil
+        ),
+        sessionTilt: SessionTiltMetrics(
+            totalSessions: 0, avgGamesPerSession: 0,
+            warmUpGames: 0, warmUpWins: 0,
+            earlySessionGames: 0, earlySessionWins: 0,
+            lateSessionGames: 0, lateSessionWins: 0,
+            postTwoLossGames: 0, postTwoLossWins: 0,
+            verdictTitle: "NO DATA",
+            verdictSubtitle: "Sync match history to analyze session fatigue and tilt.",
+            isWarning: false
+        ),
+        sessions: [],
+        championStats: [],
+        championStatsById: [:],
+        lobbyMetaChampions: [],
+        lobbyMetaById: [:]
+    )
+}
+
+public struct ArchiveBackupImportResult: Sendable, Equatable {
+    public let totalInBackup: Int
+    public let addedMatches: Int
+    public let upgradedMatches: Int
+    public let totalMatchesAfter: Int
+    public let addedPresets: Int
 }
 
 public struct CarryIndexMetrics: Sendable {

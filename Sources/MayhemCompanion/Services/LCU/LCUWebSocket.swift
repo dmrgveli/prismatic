@@ -11,6 +11,7 @@ public actor LCUWebSocketClient {
     private let session: URLSession
     private let delegate: LocalhostTrustDelegate
     private var listenTask: Task<Void, Never>?
+    private var activeConnectionID = UUID()
 
     public init() {
         let delegate = LocalhostTrustDelegate()
@@ -26,6 +27,9 @@ public actor LCUWebSocketClient {
     ) {
         disconnect()
 
+        let connectionID = UUID()
+        self.activeConnectionID = connectionID
+
         var request = URLRequest(url: credentials.webSocketURL)
         request.setValue(credentials.authHeaderValue, forHTTPHeaderField: "Authorization")
 
@@ -35,28 +39,47 @@ public actor LCUWebSocketClient {
 
         // Subscribe to all LCU JSON API events using WAMP opcode 5
         let subscribePayload = "[5, \"OnJsonApiEvent\"]"
-        wsTask.send(.string(subscribePayload)) { _ in }
+        wsTask.send(.string(subscribePayload)) { [weak self] error in
+            guard error != nil else { return }
+            Task {
+                await self?.handleSocketFailure(connectionID: connectionID, onDisconnect: onDisconnect)
+            }
+        }
 
         listenTask = Task {
-            await self.receiveLoop(wsTask: wsTask, onEvent: onEvent, onDisconnect: onDisconnect)
+            await self.receiveLoop(
+                connectionID: connectionID,
+                wsTask: wsTask,
+                onEvent: onEvent,
+                onDisconnect: onDisconnect
+            )
         }
     }
 
     public func disconnect() {
+        activeConnectionID = UUID()
         listenTask?.cancel()
         listenTask = nil
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
     }
 
+    private func handleSocketFailure(connectionID: UUID, onDisconnect: @escaping @Sendable () -> Void) {
+        guard connectionID == activeConnectionID else { return }
+        disconnect()
+        onDisconnect()
+    }
+
     private func receiveLoop(
+        connectionID: UUID,
         wsTask: URLSessionWebSocketTask,
         onEvent: @escaping @Sendable (LCUWebSocketEvent) -> Void,
         onDisconnect: @escaping @Sendable () -> Void
     ) async {
-        while !Task.isCancelled {
+        while !Task.isCancelled && connectionID == activeConnectionID {
             do {
                 let message = try await wsTask.receive()
+                guard !Task.isCancelled && connectionID == activeConnectionID else { break }
                 switch message {
                 case .string(let text):
                     if let event = Self.parseWAMPMessage(text) {
@@ -71,7 +94,8 @@ public actor LCUWebSocketClient {
                     break
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && connectionID == activeConnectionID {
+                    disconnect()
                     onDisconnect()
                 }
                 break
@@ -96,8 +120,11 @@ public actor LCUWebSocketClient {
             if JSONSerialization.isValidJSONObject(inner),
                let encoded = try? JSONSerialization.data(withJSONObject: inner) {
                 eventData = encoded
-            } else if let str = inner as? String {
-                eventData = Data("\"\(str)\"".utf8)
+            } else if let str = inner as? String,
+                      let encoded = try? JSONEncoder().encode(str) {
+                eventData = encoded
+            } else if let num = inner as? NSNumber {
+                eventData = Data(num.stringValue.utf8)
             } else {
                 eventData = Data()
             }

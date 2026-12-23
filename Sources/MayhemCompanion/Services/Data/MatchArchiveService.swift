@@ -51,15 +51,126 @@ public enum MatchArchiveService {
         return (isAramMap || isMayhem, isMayhem)
     }
 
+    public static let deepScanQueueTags: [(tag: String, label: String)] = [
+        ("q_2400", "ARAM: Mayhem"),
+        ("q_450", "Classic ARAM"),
+        ("q_420", "Ranked Solo"),
+        ("q_440", "Ranked Flex"),
+        ("q_1700", "Arena"),
+        ("q_400", "Normal Draft"),
+        ("q_490", "Quickplay")
+    ]
+
+    public static func buildSGPPageURL(
+        baseURL: String,
+        puuid: String,
+        startIndex: Int,
+        count: Int,
+        queueTag: String? = nil
+    ) -> URL? {
+        let trimmedBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
+        var query = "startIndex=\(startIndex)&count=\(count)"
+        if let queueTag, !queueTag.isEmpty {
+            query += "&tag=\(queueTag)"
+        }
+        return URL(string: "\(trimmedBase)/match-history-query/v1/products/lol/player/\(puuid)/SUMMARY?\(query)")
+    }
+
+    private struct SGPContext: Sendable {
+        let endpoint: WorkingSGPEndpoint?
+        let regionCode: String
+    }
+
+    @MainActor
+    private static func discoverSGPContext(lcu: LCUService, puuid: String) async -> SGPContext {
+        var candidateTokens: [String] = []
+        if let sessionToken = try? await lcu.getLeagueSessionToken(), !sessionToken.isEmpty {
+            candidateTokens.append(sessionToken)
+        }
+        if let entitlementsToken = try? await lcu.getEntitlementsAccessToken(),
+           !entitlementsToken.isEmpty,
+           !candidateTokens.contains(entitlementsToken) {
+            candidateTokens.append(entitlementsToken)
+        }
+
+        let regionInfo = try? await lcu.getRegionLocale()
+        let regionCode = regionInfo?.webRegion ?? regionInfo?.region ?? "EUW1"
+
+        var candidateBaseURLs: [String] = sgpBaseURLs(for: regionCode)
+        let configURLs = await lcu.discoverSGPBaseURLsFromPlatformConfig()
+        for url in configURLs where !candidateBaseURLs.contains(url) {
+            candidateBaseURLs.append(url)
+        }
+
+        guard !candidateTokens.isEmpty else {
+            return SGPContext(endpoint: nil, regionCode: regionCode)
+        }
+        let endpoint = await findWorkingSGPEndpoint(baseURLs: candidateBaseURLs, tokens: candidateTokens, puuid: puuid)
+        return SGPContext(endpoint: endpoint, regionCode: regionCode)
+    }
+
+    private static func makeArchivedMatch(
+        from game: ParsedSGPMatch,
+        isMayhem: Bool,
+        includeSocialAndLobby: Bool
+    ) -> ArchivedMatch {
+        ArchivedMatch(
+            gameId: game.gameId,
+            playedAt: game.playedAt,
+            durationSeconds: game.durationSeconds,
+            queueId: game.queueId,
+            gameMode: game.gameMode,
+            isMayhem: isMayhem,
+            championId: game.championId,
+            win: game.win,
+            kills: game.kills,
+            deaths: game.deaths,
+            assists: game.assists,
+            damageToChampions: game.damageToChampions,
+            goldEarned: game.goldEarned,
+            augmentIds: game.augmentIds,
+            doubleKills: game.doubleKills,
+            tripleKills: game.tripleKills,
+            quadraKills: game.quadraKills,
+            pentaKills: game.pentaKills,
+            largestMultiKill: game.largestMultiKill,
+            largestKillingSpree: game.largestKillingSpree,
+            firstBloodKill: game.firstBloodKill,
+            totalDamageTaken: game.totalDamageTaken,
+            damageSelfMitigated: game.damageSelfMitigated,
+            totalHeal: game.totalHeal,
+            totalHealsOnTeammates: game.totalHealsOnTeammates,
+            totalShieldedOnTeammates: game.totalShieldedOnTeammates,
+            timeCCingOthers: game.timeCCingOthers,
+            damageToTurrets: game.damageToTurrets,
+            longestTimeSpentLiving: game.longestTimeSpentLiving,
+            snowballsHit: game.snowballsHit,
+            skillshotsHit: game.skillshotsHit,
+            skillshotsDodged: game.skillshotsDodged,
+            killParticipation: game.killParticipation,
+            teamDamagePercentage: game.teamDamagePercentage,
+            hasRichTelemetry: true,
+            teammatesRaw: includeSocialAndLobby ? ArchivedMatch.encodeTeammates(game.teammates) : "",
+            opponentsRaw: includeSocialAndLobby ? ArchivedMatch.encodeTeammates(game.opponents) : "",
+            lobbySamplesRaw: includeSocialAndLobby ? ArchivedMatch.encodeLobbySamples(game.lobbySamples) : "",
+            teamPosition: game.teamPosition,
+            cs: game.cs,
+            visionScore: game.visionScore,
+            wardsPlaced: game.wardsPlaced,
+            placement: game.placement,
+            subteamId: game.subteamId
+        )
+    }
+
     /// Pulls ALL available historical matches directly from Riot's SGP Match History service
-    /// (paginating until Riot SGP returns no more matches, up to a 5,000-match safety cap)
+    /// (unfiltered pagination + per-queue deep scan across ARAM/Mayhem/Rift/Arena until Riot stops returning games)
     /// and enriches previously imported records with rich telemetry & teammate lists.
     @MainActor
     public static func syncHistoricalMatches(
         lcu: LCUService,
         puuid: String,
         archiveStore: LocalArchiveStore,
-        maxGames: Int = 5000,
+        maxGames: Int = .max,
         onProgress: (@MainActor (String) -> Void)? = nil
     ) async throws -> MatchArchiveSyncResult {
         var existingByGameId: [Int64: ArchivedMatch] = Dictionary(uniqueKeysWithValues: archiveStore.matches.map { ($0.gameId, $0) })
@@ -71,32 +182,13 @@ public enum MatchArchiveService {
         var usedSGP = false
         var activeSource = "LCU Match History"
 
-        // 1) Collect candidate SGP Bearer tokens from LCU
-        var candidateTokens: [String] = []
-        if let sessionToken = try? await lcu.getLeagueSessionToken(), !sessionToken.isEmpty {
-            candidateTokens.append(sessionToken)
-        }
-        if let entitlementsToken = try? await lcu.getEntitlementsAccessToken(),
-           !entitlementsToken.isEmpty,
-           !candidateTokens.contains(entitlementsToken) {
-            candidateTokens.append(entitlementsToken)
-        }
+        // 1-3) Discover & probe SGP endpoint
+        onProgress?("Asking Riot for your matches")
+        let sgp = await discoverSGPContext(lcu: lcu, puuid: puuid)
+        let regionCode = sgp.regionCode
 
-        // 2) Collect candidate SGP base URLs: region-matched hosts first, then live platform config
-        let regionInfo = try? await lcu.getRegionLocale()
-        let regionCode = regionInfo?.webRegion ?? regionInfo?.region ?? "EUW1"
-
-        var candidateBaseURLs: [String] = sgpBaseURLs(for: regionCode)
-        let configURLs = await lcu.discoverSGPBaseURLsFromPlatformConfig()
-        for url in configURLs where !candidateBaseURLs.contains(url) {
-            candidateBaseURLs.append(url)
-        }
-
-        // 3) Probe & paginate SGP until Riot's history ends (or user cancels)
-        if !candidateTokens.isEmpty {
-            onProgress?("Probing Riot SGP servers (\(regionCode))...")
-            if let endpoint = await findWorkingSGPEndpoint(baseURLs: candidateBaseURLs, tokens: candidateTokens, puuid: puuid) {
-                usedSGP = true
+        if let endpoint = sgp.endpoint {
+            usedSGP = true
                 let hostShort = URL(string: endpoint.baseURL)?.host ?? endpoint.baseURL
                 activeSource = "SGP (\(hostShort))"
 
@@ -104,14 +196,15 @@ public enum MatchArchiveService {
                 var seenInRun: Set<Int64> = []
                 let requestBatchSize = 100
 
-                while startIndex < maxGames && !Task.isCancelled {
-                    onProgress?("SGP (\(regionCode)): \(scanned) scanned • \(imported) new • \(enriched) enriched...")
+                // Phase A: Unfiltered global history pass
+                while scanned < maxGames && !Task.isCancelled {
+                    onProgress?("\(scanned.formatted()) games read, \(imported.formatted()) of them new")
                     let pageItems = await fetchSGPPage(
                         baseURL: endpoint.baseURL,
                         puuid: puuid,
                         token: endpoint.token,
                         startIndex: startIndex,
-                        count: min(requestBatchSize, maxGames - startIndex)
+                        count: min(requestBatchSize, maxGames - scanned)
                     )
                     if pageItems.isEmpty || Task.isCancelled { break }
 
@@ -144,52 +237,7 @@ public enum MatchArchiveService {
                             continue
                         }
 
-                        let record = ArchivedMatch(
-                            gameId: game.gameId,
-                            playedAt: game.playedAt,
-                            durationSeconds: game.durationSeconds,
-                            queueId: game.queueId,
-                            gameMode: game.gameMode,
-                            isMayhem: classification.isMayhem,
-                            championId: game.championId,
-                            win: game.win,
-                            kills: game.kills,
-                            deaths: game.deaths,
-                            assists: game.assists,
-                            damageToChampions: game.damageToChampions,
-                            goldEarned: game.goldEarned,
-                            augmentIds: game.augmentIds,
-                            doubleKills: game.doubleKills,
-                            tripleKills: game.tripleKills,
-                            quadraKills: game.quadraKills,
-                            pentaKills: game.pentaKills,
-                            largestMultiKill: game.largestMultiKill,
-                            largestKillingSpree: game.largestKillingSpree,
-                            firstBloodKill: game.firstBloodKill,
-                            totalDamageTaken: game.totalDamageTaken,
-                            damageSelfMitigated: game.damageSelfMitigated,
-                            totalHeal: game.totalHeal,
-                            totalHealsOnTeammates: game.totalHealsOnTeammates,
-                            totalShieldedOnTeammates: game.totalShieldedOnTeammates,
-                            timeCCingOthers: game.timeCCingOthers,
-                            damageToTurrets: game.damageToTurrets,
-                            longestTimeSpentLiving: game.longestTimeSpentLiving,
-                            snowballsHit: game.snowballsHit,
-                            skillshotsHit: game.skillshotsHit,
-                            skillshotsDodged: game.skillshotsDodged,
-                            killParticipation: game.killParticipation,
-                            teamDamagePercentage: game.teamDamagePercentage,
-                            hasRichTelemetry: true,
-                            teammatesRaw: ArchivedMatch.encodeTeammates(game.teammates),
-                            opponentsRaw: ArchivedMatch.encodeTeammates(game.opponents),
-                            lobbySamplesRaw: ArchivedMatch.encodeLobbySamples(game.lobbySamples),
-                            teamPosition: game.teamPosition,
-                            cs: game.cs,
-                            visionScore: game.visionScore,
-                            wardsPlaced: game.wardsPlaced,
-                            placement: game.placement,
-                            subteamId: game.subteamId
-                        )
+                        let record = makeArchivedMatch(from: game, isMayhem: classification.isMayhem, includeSocialAndLobby: true)
                         archiveStore.upsert(record)
                         existingByGameId[game.gameId] = record
                         imported += 1
@@ -199,14 +247,80 @@ public enum MatchArchiveService {
                     if newInPage == 0 { break }
                     startIndex += pageItems.count
                     archiveStore.save()
-                    try? await Task.sleep(for: .milliseconds(140))
+                    if pageItems.count < requestBatchSize { break }
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+
+                // Phase B: Per-queue deep scan (`tag=q_<id>`) to pierce the unfiltered ~1,000-game SGP ceiling
+                if maxGames > 100 && !Task.isCancelled {
+                    for q in deepScanQueueTags where scanned < maxGames && !Task.isCancelled {
+                        var tagStartIndex = 0
+                        var tagEmptyNewStreak = 0
+                        while tagStartIndex < 2000 && scanned < maxGames && !Task.isCancelled {
+                            onProgress?("Older \(q.label) games: \(scanned.formatted()) read, \(imported.formatted()) new")
+                            let pageItems = await fetchSGPPage(
+                                baseURL: endpoint.baseURL,
+                                puuid: puuid,
+                                token: endpoint.token,
+                                startIndex: tagStartIndex,
+                                count: requestBatchSize,
+                                queueTag: q.tag
+                            )
+                            if pageItems.isEmpty || Task.isCancelled { break }
+
+                            var newInPage = 0
+                            for game in pageItems {
+                                if !seenInRun.insert(game.gameId).inserted { continue }
+                                newInPage += 1
+                                scanned += 1
+
+                                let classification = classifyAramMatch(
+                                    queueId: game.queueId,
+                                    gameMode: game.gameMode,
+                                    mapId: game.mapId,
+                                    augmentIds: game.augmentIds
+                                )
+                                let detectedMode = AppGameMode.detect(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId)
+                                let isSupported = classification.isAram || detectedMode == .summonersRift || detectedMode == .arena
+                                guard isSupported else { continue }
+
+                                if let existing = existingByGameId[game.gameId] {
+                                    if !existing.hasRichTelemetry
+                                        || existing.teammatesRaw.isEmpty
+                                        || existing.opponentsRaw.isEmpty
+                                        || existing.lobbySamplesRaw.isEmpty
+                                        || (detectedMode == .summonersRift && existing.teamPosition.isEmpty && !game.teamPosition.isEmpty)
+                                        || (detectedMode == .arena && existing.placement == 0 && game.placement > 0) {
+                                        applyRichTelemetry(from: game, to: existing)
+                                        enriched += 1
+                                    }
+                                    continue
+                                }
+
+                                let record = makeArchivedMatch(from: game, isMayhem: classification.isMayhem, includeSocialAndLobby: true)
+                                archiveStore.upsert(record)
+                                existingByGameId[game.gameId] = record
+                                imported += 1
+                                if classification.isMayhem { mayhemImported += 1 }
+                            }
+
+                            tagStartIndex += pageItems.count
+                            if newInPage > 0 {
+                                tagEmptyNewStreak = 0
+                                archiveStore.save()
+                            } else {
+                                tagEmptyNewStreak += 1
+                            }
+                        if pageItems.count < requestBatchSize || tagEmptyNewStreak >= 12 { break }
+                        try? await Task.sleep(for: .milliseconds(120))
+                    }
                 }
             }
         }
 
         // 4) Fallback to LCU local match history only if SGP could not connect
         if !usedSGP {
-            onProgress?("SGP unavailable — falling back to LCU Match History...")
+            onProgress?("Reading the shorter list the client keeps")
             let pageSize = 40
             for page in 0..<5 {
                 let beg = page * pageSize
@@ -272,7 +386,7 @@ public enum MatchArchiveService {
             }
         }
 
-        archiveStore.save()
+        await archiveStore.flushSave()
         return MatchArchiveSyncResult(
             scannedCount: scanned,
             importedCount: imported,
@@ -395,10 +509,10 @@ public enum MatchArchiveService {
         token: String,
         startIndex: Int,
         count: Int,
-        allowRetry: Bool = true
+        queueTag: String? = nil,
+        retriesRemaining: Int = 3
     ) async -> [ParsedSGPMatch] {
-        let trimmedBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
-        guard let url = URL(string: "\(trimmedBase)/match-history-query/v1/products/lol/player/\(puuid)/SUMMARY?startIndex=\(startIndex)&count=\(count)") else {
+        guard let url = buildSGPPageURL(baseURL: baseURL, puuid: puuid, startIndex: startIndex, count: count, queueTag: queueTag) else {
             return []
         }
         var req = URLRequest(url: url)
@@ -410,9 +524,18 @@ public enum MatchArchiveService {
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let http = response as? HTTPURLResponse else { return [] }
-            if http.statusCode == 429 && allowRetry {
-                try? await Task.sleep(for: .seconds(1))
-                return await fetchSGPPage(baseURL: baseURL, puuid: puuid, token: token, startIndex: startIndex, count: count, allowRetry: false)
+            if http.statusCode == 429 && retriesRemaining > 0 {
+                let delaySeconds = pow(2.0, Double(3 - retriesRemaining))
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                return await fetchSGPPage(
+                    baseURL: baseURL,
+                    puuid: puuid,
+                    token: token,
+                    startIndex: startIndex,
+                    count: count,
+                    queueTag: queueTag,
+                    retriesRemaining: retriesRemaining - 1
+                )
             }
             guard (200...299).contains(http.statusCode) else {
                 return []
@@ -438,25 +561,10 @@ public enum MatchArchiveService {
         includeAllModes: Bool = false,
         onProgress: ((_ scanned: Int, _ matches: [ArchivedMatch], _ status: String) -> Void)? = nil
     ) async -> (matches: [ArchivedMatch], sourceLabel: String, totalScanned: Int, reachedEnd: Bool) {
-        var candidateTokens: [String] = []
-        if let sessionToken = try? await lcu.getLeagueSessionToken(), !sessionToken.isEmpty {
-            candidateTokens.append(sessionToken)
-        }
-        if let entitlementsToken = try? await lcu.getEntitlementsAccessToken(),
-           !entitlementsToken.isEmpty,
-           !candidateTokens.contains(entitlementsToken) {
-            candidateTokens.append(entitlementsToken)
-        }
+        let sgp = await discoverSGPContext(lcu: lcu, puuid: puuid)
+        let regionCode = sgp.regionCode
 
-        let regionInfo = try? await lcu.getRegionLocale()
-        let regionCode = regionInfo?.webRegion ?? regionInfo?.region ?? "EUW1"
-        var candidateBaseURLs = sgpBaseURLs(for: regionCode)
-        for url in await lcu.discoverSGPBaseURLsFromPlatformConfig() where !candidateBaseURLs.contains(url) {
-            candidateBaseURLs.append(url)
-        }
-
-        if !candidateTokens.isEmpty,
-           let endpoint = await findWorkingSGPEndpoint(baseURLs: candidateBaseURLs, tokens: candidateTokens, puuid: puuid) {
+        if let endpoint = sgp.endpoint {
             var startIndex = 0
             var seenInRun: Set<Int64> = []
             var allResults: [ArchivedMatch] = []
@@ -464,8 +572,8 @@ public enum MatchArchiveService {
             var reachedEnd = false
             let batchLimit = 100
 
-            while startIndex < maxGames && !Task.isCancelled {
-                let requestCount = min(batchLimit, maxGames - startIndex)
+            while totalScanned < maxGames && !Task.isCancelled {
+                let requestCount = min(batchLimit, maxGames - totalScanned)
                 let page = await fetchSGPPage(
                     baseURL: endpoint.baseURL,
                     puuid: puuid,
@@ -487,43 +595,7 @@ public enum MatchArchiveService {
 
                     let cls = classifyAramMatch(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId, augmentIds: game.augmentIds)
                     if !includeAllModes && !cls.isAram { continue }
-                    allResults.append(ArchivedMatch(
-                        gameId: game.gameId,
-                        playedAt: game.playedAt,
-                        durationSeconds: game.durationSeconds,
-                        queueId: game.queueId,
-                        gameMode: game.gameMode,
-                        isMayhem: cls.isMayhem,
-                        championId: game.championId,
-                        win: game.win,
-                        kills: game.kills,
-                        deaths: game.deaths,
-                        assists: game.assists,
-                        damageToChampions: game.damageToChampions,
-                        goldEarned: game.goldEarned,
-                        augmentIds: game.augmentIds,
-                        doubleKills: game.doubleKills,
-                        tripleKills: game.tripleKills,
-                        quadraKills: game.quadraKills,
-                        pentaKills: game.pentaKills,
-                        largestMultiKill: game.largestMultiKill,
-                        largestKillingSpree: game.largestKillingSpree,
-                        firstBloodKill: game.firstBloodKill,
-                        totalDamageTaken: game.totalDamageTaken,
-                        damageSelfMitigated: game.damageSelfMitigated,
-                        totalHeal: game.totalHeal,
-                        totalHealsOnTeammates: game.totalHealsOnTeammates,
-                        totalShieldedOnTeammates: game.totalShieldedOnTeammates,
-                        timeCCingOthers: game.timeCCingOthers,
-                        damageToTurrets: game.damageToTurrets,
-                        longestTimeSpentLiving: game.longestTimeSpentLiving,
-                        snowballsHit: game.snowballsHit,
-                        skillshotsHit: game.skillshotsHit,
-                        skillshotsDodged: game.skillshotsDodged,
-                        killParticipation: game.killParticipation,
-                        teamDamagePercentage: game.teamDamagePercentage,
-                        hasRichTelemetry: true
-                    ))
+                    allResults.append(makeArchivedMatch(from: game, isMayhem: cls.isMayhem, includeSocialAndLobby: false))
                 }
 
                 if newInPage == 0 {
@@ -533,16 +605,61 @@ public enum MatchArchiveService {
 
                 startIndex += page.count
                 let sortedNow = allResults.sorted { $0.playedAt > $1.playedAt }
-                onProgress?(totalScanned, sortedNow, "SGP (\(regionCode)): \(totalScanned) scanned • \(sortedNow.count) \(includeAllModes ? "matches" : "ARAM") found...")
+                onProgress?(totalScanned, sortedNow, "\(totalScanned.formatted()) games read, \(sortedNow.count.formatted()) kept")
 
                 if page.count < requestCount {
                     reachedEnd = true
                     break
                 }
 
-                if startIndex < maxGames {
-                    try? await Task.sleep(for: .milliseconds(120))
+                if totalScanned < maxGames {
+                    try? await Task.sleep(for: .milliseconds(110))
                 }
+            }
+
+            // Phase B: Per-queue deep scan (`tag=q_<id>`) when loading full history
+            if maxGames > 100 && !Task.isCancelled {
+                let queueTags = includeAllModes
+                    ? deepScanQueueTags
+                    : [("q_2400", "ARAM: Mayhem"), ("q_450", "Classic ARAM")]
+                for q in queueTags where totalScanned < maxGames && !Task.isCancelled {
+                    var tagStartIndex = 0
+                    var tagEmptyNewStreak = 0
+                    while tagStartIndex < 2000 && totalScanned < maxGames && !Task.isCancelled {
+                        let page = await fetchSGPPage(
+                            baseURL: endpoint.baseURL,
+                            puuid: puuid,
+                            token: endpoint.token,
+                            startIndex: tagStartIndex,
+                            count: batchLimit,
+                            queueTag: q.tag
+                        )
+                        if page.isEmpty || Task.isCancelled { break }
+
+                        var newInPage = 0
+                        for game in page {
+                            if !seenInRun.insert(game.gameId).inserted { continue }
+                            newInPage += 1
+                            totalScanned += 1
+
+                            let cls = classifyAramMatch(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId, augmentIds: game.augmentIds)
+                            if !includeAllModes && !cls.isAram { continue }
+                            allResults.append(makeArchivedMatch(from: game, isMayhem: cls.isMayhem, includeSocialAndLobby: false))
+                        }
+
+                        tagStartIndex += page.count
+                        if newInPage > 0 {
+                            tagEmptyNewStreak = 0
+                            let sortedNow = allResults.sorted { $0.playedAt > $1.playedAt }
+                            onProgress?(totalScanned, sortedNow, "Older \(q.label) games: \(totalScanned.formatted()) read, \(sortedNow.count.formatted()) kept")
+                        } else {
+                            tagEmptyNewStreak += 1
+                        }
+                        if page.count < batchLimit || tagEmptyNewStreak >= 12 { break }
+                        try? await Task.sleep(for: .milliseconds(110))
+                    }
+                }
+                reachedEnd = !Task.isCancelled
             }
 
             let sorted = allResults.sorted { $0.playedAt > $1.playedAt }
@@ -744,66 +861,108 @@ public enum MatchArchiveService {
             let qId = detailed.queueId ?? 0
             let gMode = detailed.gameMode ?? eog.gameMode ?? "ARAM"
             let mId = detailed.mapId ?? 0
-            let classification = classifyAramMatch(queueId: qId, gameMode: gMode, mapId: mId, augmentIds: augments)
-            guard classification.isAram else { return }
+        let classification = classifyAramMatch(queueId: qId, gameMode: gMode, mapId: mId, augmentIds: augments)
+        let detectedMode = AppGameMode.detect(queueId: qId, gameMode: gMode, mapId: mId)
+        guard classification.isAram || detectedMode == .summonersRift || detectedMode == .arena else { return }
 
-            let record = ArchivedMatch(
-                gameId: gameId,
-                playedAt: Date(),
-                durationSeconds: detailed.gameDuration ?? eog.gameLength ?? 0,
-                queueId: qId,
-                gameMode: gMode,
-                isMayhem: classification.isMayhem,
-                championId: participant.championId,
-                win: stats?.win ?? false,
-                kills: stats?.kills ?? 0,
-                deaths: stats?.deaths ?? 0,
-                assists: stats?.assists ?? 0,
-                damageToChampions: stats?.totalDamageDealtToChampions ?? 0,
-                goldEarned: stats?.goldEarned ?? 0,
-                augmentIds: augments,
-                premadeNames: premadeNames
+        var teammates: [TeammateRef] = []
+        var opponents: [TeammateRef] = []
+        var lobbySamples: [LobbyPlayerSample] = []
+        if let participants = detailed.participants {
+            let myTeamId = participant.teamId
+            let identityByPid = Dictionary(
+                (detailed.participantIdentities ?? []).map { ($0.participantId, $0.player) },
+                uniquingKeysWith: { first, _ in first }
             )
-            archiveStore.upsert(record)
-            archiveStore.save()
-            return
+            for p in participants {
+                let pStats = p.stats
+                lobbySamples.append(LobbyPlayerSample(
+                    championId: p.championId,
+                    win: pStats?.win ?? false,
+                    augmentIds: pStats?.augmentIds ?? []
+                ))
+                if let player = identityByPid[p.participantId],
+                   let pPuuid = player?.puuid, !pPuuid.isEmpty, pPuuid != puuid {
+                    let name: String = {
+                        if let gn = player?.gameName, !gn.isEmpty {
+                            let tl = player?.tagLine ?? ""
+                            return tl.isEmpty ? gn : "\(gn)#\(tl)"
+                        }
+                        return player?.summonerName ?? "Player"
+                    }()
+                    let ref = TeammateRef(puuid: pPuuid, displayName: name)
+                    if p.teamId == myTeamId {
+                        teammates.append(ref)
+                    } else {
+                        opponents.append(ref)
+                    }
+                }
+            }
         }
 
-        guard let local = eog.localPlayer, let champId = local.championId else { return }
-        let stats = local.stats ?? [:]
-        let augments = [
-            stats["PLAYER_AUGMENT_1"],
-            stats["PLAYER_AUGMENT_2"],
-            stats["PLAYER_AUGMENT_3"],
-            stats["PLAYER_AUGMENT_4"],
-            stats["PLAYER_AUGMENT_5"],
-            stats["PLAYER_AUGMENT_6"]
-        ].compactMap { $0 }.filter { $0 > 0 }
-
-        let gMode = eog.gameMode ?? "ARAM"
-        let classification = classifyAramMatch(queueId: 0, gameMode: gMode, mapId: 12, augmentIds: augments)
-        guard classification.isAram else { return }
-
-        let didWin = (stats["WIN"] ?? 0) > 0
         let record = ArchivedMatch(
             gameId: gameId,
             playedAt: Date(),
-            durationSeconds: eog.gameLength ?? 0,
-            queueId: 0,
+            durationSeconds: detailed.gameDuration ?? eog.gameLength ?? 0,
+            queueId: qId,
             gameMode: gMode,
             isMayhem: classification.isMayhem,
-            championId: champId,
-            win: didWin,
-            kills: stats["CHAMPIONS_KILLED"] ?? 0,
-            deaths: stats["NUM_DEATHS"] ?? 0,
-            assists: stats["ASSISTS"] ?? 0,
-            damageToChampions: stats["TOTAL_DAMAGE_DEALT_TO_CHAMPIONS"] ?? 0,
-            goldEarned: stats["GOLD_EARNED"] ?? 0,
+            championId: participant.championId,
+            win: stats?.win ?? false,
+            kills: stats?.kills ?? 0,
+            deaths: stats?.deaths ?? 0,
+            assists: stats?.assists ?? 0,
+            damageToChampions: stats?.totalDamageDealtToChampions ?? 0,
+            goldEarned: stats?.goldEarned ?? 0,
             augmentIds: augments,
-            premadeNames: premadeNames
+            premadeNames: premadeNames,
+            teammatesRaw: ArchivedMatch.encodeTeammates(teammates),
+            opponentsRaw: ArchivedMatch.encodeTeammates(opponents),
+            lobbySamplesRaw: ArchivedMatch.encodeLobbySamples(lobbySamples),
+            cs: stats?.totalMinionsKilled ?? 0
         )
         archiveStore.upsert(record)
-        archiveStore.save()
+        await archiveStore.flushSave()
+        return
+    }
+
+    guard let local = eog.localPlayer, let champId = local.championId else { return }
+    let stats = local.stats ?? [:]
+    let augments = [
+        stats["PLAYER_AUGMENT_1"],
+        stats["PLAYER_AUGMENT_2"],
+        stats["PLAYER_AUGMENT_3"],
+        stats["PLAYER_AUGMENT_4"],
+        stats["PLAYER_AUGMENT_5"],
+        stats["PLAYER_AUGMENT_6"]
+    ].compactMap { $0 }.filter { $0 > 0 }
+
+    let gMode = eog.gameMode ?? "ARAM"
+    let fallbackMapId = gMode.uppercased().contains("CHERRY") ? 30 : (gMode.uppercased().contains("CLASSIC") ? 11 : 12)
+    let classification = classifyAramMatch(queueId: 0, gameMode: gMode, mapId: fallbackMapId, augmentIds: augments)
+    let detectedMode = AppGameMode.detect(queueId: 0, gameMode: gMode, mapId: fallbackMapId)
+    guard classification.isAram || detectedMode == .summonersRift || detectedMode == .arena else { return }
+
+    let didWin = (stats["WIN"] ?? 0) > 0
+    let record = ArchivedMatch(
+        gameId: gameId,
+        playedAt: Date(),
+        durationSeconds: eog.gameLength ?? 0,
+        queueId: 0,
+        gameMode: gMode,
+        isMayhem: classification.isMayhem,
+        championId: champId,
+        win: didWin,
+        kills: stats["CHAMPIONS_KILLED"] ?? 0,
+        deaths: stats["NUM_DEATHS"] ?? 0,
+        assists: stats["ASSISTS"] ?? 0,
+        damageToChampions: stats["TOTAL_DAMAGE_DEALT_TO_CHAMPIONS"] ?? 0,
+        goldEarned: stats["GOLD_EARNED"] ?? 0,
+        augmentIds: augments,
+        premadeNames: premadeNames
+    )
+    archiveStore.upsert(record)
+    await archiveStore.flushSave()
     }
 
     public static func findLocalParticipant(in match: LCUMatchSummary, puuid: String) -> LCUMatchParticipant? {
@@ -819,7 +978,10 @@ public enum MatchArchiveService {
     // MARK: - Rich Analytics & Aggregations
 
     public static func computeOverviewMetrics(_ matches: [ArchivedMatch]) -> ArchiveOverviewMetrics {
-        let sortedChrono = matches.sorted { $0.playedAt < $1.playedAt }
+        let sortedChrono = matches.sorted { lhs, rhs in
+            if lhs.playedAt != rhs.playedAt { return lhs.playedAt < rhs.playedAt }
+            return lhs.gameId < rhs.gameId
+        }
         let total = matches.count
         let wins = matches.filter(\.win).count
         let losses = total - wins
@@ -907,7 +1069,7 @@ public enum MatchArchiveService {
 
     public static func aggregateByChampion(_ matches: [ArchivedMatch]) -> [ChampionArchiveStat] {
         let grouped = Dictionary(grouping: matches, by: \.championId)
-        return grouped.map { champId, list in
+        return grouped.sorted { $0.key < $1.key }.map { champId, list in
             let count = list.count
             let wins = list.filter(\.win).count
             let avgK = Double(list.reduce(0) { $0 + $1.kills }) / Double(count)
@@ -958,9 +1120,9 @@ public enum MatchArchiveService {
             }
         }
 
-        return counts.map { augId, info in
+        return counts.sorted { $0.key < $1.key }.map { augId, info in
             let topChamps = info.champs
-                .sorted { $0.value > $1.value }
+                .sorted { ($0.value, $1.key) > ($1.value, $0.key) }
                 .prefix(3)
                 .map(\.key)
             return AugmentArchiveStat(
@@ -996,7 +1158,7 @@ public enum MatchArchiveService {
             }
         }
 
-        return map.map { puuid, info in
+        return map.sorted { $0.key < $1.key }.map { puuid, info in
             let friend = friendByPuuid[puuid]
             let displayName = friend?.displayRiotId ?? info.name
             return TeammateArchiveStat(
@@ -1054,10 +1216,10 @@ public enum MatchArchiveService {
             }
         }
 
-        return pairs.values
+        return pairs.sorted { $0.key < $1.key }.map(\.value)
             .filter { $0.games >= minGames }
             .map { info in
-                let topChamps = info.champs.sorted { $0.value > $1.value }.prefix(3).map(\.key)
+                let topChamps = info.champs.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.prefix(3).map(\.key)
                 return AugmentComboStat(
                     augA: info.a,
                     augB: info.b,
@@ -1093,6 +1255,7 @@ public enum MatchArchiveService {
 
         return counts
             .filter { $0.value.games >= minGames }
+            .sorted { $0.key < $1.key }
             .map { cid, info in
                 LobbyMetaChampionStat(championId: cid, games: info.games, wins: info.wins)
             }
@@ -1118,7 +1281,7 @@ public enum MatchArchiveService {
                 map[opp.puuid] = entry
             }
         }
-        return map.map { puuid, info in
+        return map.sorted { $0.key < $1.key }.map { puuid, info in
             RivalArchiveStat(
                 puuid: puuid,
                 displayName: info.name,
@@ -1149,7 +1312,7 @@ public enum MatchArchiveService {
                 map[cid] = entry
             }
         }
-        return map.map { cid, info in
+        return map.sorted { $0.key < $1.key }.map { cid, info in
             EnemyChampionStat(
                 championId: cid,
                 games: info.games,
@@ -1159,27 +1322,19 @@ public enum MatchArchiveService {
         }
     }
 
-    // MARK: - Tilt & Session Fatigue Detector
+    // MARK: - Session Grouping & Tilt / Session Fatigue Detector
 
-    public static func computeSessionTiltMetrics(
+    private static func splitChronologicalSessions(
         _ matches: [ArchivedMatch],
         sessionGapMinutes: Int = 45
-    ) -> SessionTiltMetrics {
-        let sorted = matches.sorted { $0.playedAt < $1.playedAt }
-        guard !sorted.isEmpty else {
-            return SessionTiltMetrics(
-                totalSessions: 0, avgGamesPerSession: 0,
-                warmUpGames: 0, warmUpWins: 0,
-                earlySessionGames: 0, earlySessionWins: 0,
-                lateSessionGames: 0, lateSessionWins: 0,
-                postTwoLossGames: 0, postTwoLossWins: 0,
-                verdictTitle: "NO DATA",
-                verdictSubtitle: "Sync match history to analyze session fatigue and tilt.",
-                isWarning: false
-            )
+    ) -> [[ArchivedMatch]] {
+        let sorted = matches.sorted { lhs, rhs in
+            if lhs.playedAt != rhs.playedAt { return lhs.playedAt < rhs.playedAt }
+            return lhs.gameId < rhs.gameId
         }
+        guard !sorted.isEmpty else { return [] }
 
-        let gapSeconds = TimeInterval(sessionGapMinutes * 60)
+        let gapSeconds = TimeInterval(max(sessionGapMinutes, 1) * 60)
         var sessions: [[ArchivedMatch]] = []
         var currentSession: [ArchivedMatch] = []
 
@@ -1194,6 +1349,83 @@ public enum MatchArchiveService {
         }
         if !currentSession.isEmpty {
             sessions.append(currentSession)
+        }
+        return sessions
+    }
+
+    /// Groups chronological matches into gaming sessions (split by >45m gap by default).
+    /// Returns sessions ordered newest-first, while `sessionIndex` numbers them 1...N chronologically.
+    public static func computeGamingSessions(
+        _ matches: [ArchivedMatch],
+        sessionGapMinutes: Int = 45
+    ) -> [GamingSession] {
+        let rawSessions = splitChronologicalSessions(matches, sessionGapMinutes: sessionGapMinutes)
+        guard !rawSessions.isEmpty else { return [] }
+
+        let built: [GamingSession] = rawSessions.enumerated().map { idx, list in
+            let first = list[0]
+            let last = list[list.count - 1]
+            let startedAt = first.playedAt
+            let endedAt = last.playedAt.addingTimeInterval(TimeInterval(max(last.durationSeconds, 0)))
+            let playDuration = list.reduce(0) { $0 + max($1.durationSeconds, 0) }
+            let spanSeconds = max(Int(endedAt.timeIntervalSince(startedAt)), playDuration)
+            let wins = list.filter(\.win).count
+            let games = list.count
+            let wr = games > 0 ? (Double(wins) / Double(games)) * 100.0 : 0.0
+            let avgDPM = games > 0 ? Int(round(list.reduce(0.0) { $0 + $1.damagePerMinute } / Double(games))) : 0
+            let totalK = list.reduce(0) { $0 + $1.kills }
+            let totalD = list.reduce(0) { $0 + $1.deaths }
+            let totalA = list.reduce(0) { $0 + $1.assists }
+            let avgKDA = Double(totalK + totalA) / Double(max(totalD, 1))
+
+            var champCounts: [Int: (games: Int, wins: Int)] = [:]
+            for m in list where m.championId > 0 {
+                var c = champCounts[m.championId] ?? (0, 0)
+                c.games += 1
+                if m.win { c.wins += 1 }
+                champCounts[m.championId] = c
+            }
+            let topChamp = champCounts.max { lhs, rhs in
+                if lhs.value.games != rhs.value.games { return lhs.value.games < rhs.value.games }
+                return lhs.value.wins < rhs.value.wins
+            }?.key
+
+            return GamingSession(
+                id: "\(first.gameId)-\(idx + 1)",
+                sessionIndex: idx + 1,
+                startedAt: startedAt,
+                endedAt: endedAt,
+                playDurationSeconds: playDuration,
+                spanSeconds: spanSeconds,
+                matches: list.reversed(),
+                games: games,
+                wins: wins,
+                losses: games - wins,
+                winRate: wr,
+                avgDPM: avgDPM,
+                avgKDA: avgKDA,
+                topChampionId: topChamp
+            )
+        }
+        return built.reversed()
+    }
+
+    public static func computeSessionTiltMetrics(
+        _ matches: [ArchivedMatch],
+        sessionGapMinutes: Int = 45
+    ) -> SessionTiltMetrics {
+        let sessions = splitChronologicalSessions(matches, sessionGapMinutes: sessionGapMinutes)
+        guard !sessions.isEmpty else {
+            return SessionTiltMetrics(
+                totalSessions: 0, avgGamesPerSession: 0,
+                warmUpGames: 0, warmUpWins: 0,
+                earlySessionGames: 0, earlySessionWins: 0,
+                lateSessionGames: 0, lateSessionWins: 0,
+                postTwoLossGames: 0, postTwoLossWins: 0,
+                verdictTitle: "NO DATA",
+                verdictSubtitle: "Sync match history to analyze session fatigue and tilt.",
+                isWarning: false
+            )
         }
 
         var warmUpG = 0, warmUpW = 0
@@ -1224,7 +1456,7 @@ public enum MatchArchiveService {
             }
         }
 
-        let avgPerSession = Double(sorted.count) / Double(max(sessions.count, 1))
+        let avgPerSession = Double(matches.count) / Double(max(sessions.count, 1))
         let warmUpWR = warmUpG > 0 ? (Double(warmUpW) / Double(warmUpG)) * 100.0 : 0
         let earlyWR = earlyG > 0 ? (Double(earlyW) / Double(earlyG)) * 100.0 : 0
         let lateWR = lateG > 0 ? (Double(lateW) / Double(lateG)) * 100.0 : 0
@@ -1291,22 +1523,42 @@ public enum MatchArchiveService {
         let avgDPM = matches.reduce(0.0) { $0 + $1.damagePerMinute } / Double(count)
         let avgTanked = Double(rich.reduce(0) { $0 + $1.totalTanked }) / Double(richCount)
         let avgSupport = Double(rich.reduce(0) { $0 + $1.totalAllySupport }) / Double(richCount)
+        // Every map has its own pace, and one side of its own: snowballs on the bridge, vision on the Rift, crowd control in the Arena.
+        let mode = matches.first?.appMode ?? .aram
+        let full: (damage: Double, tanked: Double, support: Double, kills: Double, kda: Double)
+        switch mode {
+        case .aram: full = (2800, 65_000, 12_000, 82, 5)
+        case .summonersRift: full = (1100, 60_000, 8_000, 72, 4.5)
+        case .arena: full = (2200, 90_000, 14_000, 62, 4)
+        }
         let avgSnowballs = Double(rich.reduce(0) { $0 + $1.snowballsHit }) / Double(richCount)
         let avgKP = (rich.reduce(0.0) { $0 + $1.killParticipation } / Double(richCount)) * 100.0
         let avgKDA = matches.reduce(0.0) { $0 + $1.kdaRatio } / Double(count)
 
-        let dmgScore = min(max(avgDPM / 2800.0, 0.08), 1.0)
-        let tankScore = min(max(avgTanked / 65000.0, 0.08), 1.0)
-        let supScore = min(max(avgSupport / 12000.0, 0.08), 1.0)
-        let snowScore = min(max(avgSnowballs / 10.0, 0.08), 1.0)
-        let kpScore = min(max(avgKP / 82.0, 0.08), 1.0)
-        let survScore = min(max(avgKDA / 5.0, 0.08), 1.0)
+        func score(_ value: Double, of full: Double) -> Double { min(max(value / full, 0.08), 1.0) }
+        let dmgScore = score(avgDPM, of: full.damage)
+        let tankScore = score(avgTanked, of: full.tanked)
+        let supScore = score(avgSupport, of: full.support)
+        let snowScore = mode == .aram ? score(avgSnowballs, of: 10) : 0
+        let kpScore = score(avgKP, of: full.kills)
+        let survScore = score(avgKDA, of: full.kda)
+        let own: DNAAxis
+        switch mode {
+        case .aram:
+            own = DNAAxis(id: "snow", label: "SNOWBALL", score: snowScore, rawLabel: String(format: "%.1f/g", avgSnowballs))
+        case .summonersRift:
+            let vision = matches.reduce(0.0) { $0 + Double($1.visionScore) / max(1, Double($1.durationSeconds) / 60) } / Double(count)
+            own = DNAAxis(id: "vision", label: "VISION", score: score(vision, of: 1.8), rawLabel: String(format: "%.2f/m", vision))
+        case .arena:
+            let control = Double(rich.reduce(0) { $0 + $1.timeCCingOthers }) / Double(richCount)
+            own = DNAAxis(id: "control", label: "CROWD CONTROL", score: score(control, of: 40), rawLabel: String(format: "%.0f/g", control))
+        }
 
         let axes: [DNAAxis] = [
             DNAAxis(id: "dmg", label: "DAMAGE", score: dmgScore, rawLabel: "\(Int(avgDPM))/m"),
             DNAAxis(id: "tank", label: "FRONTLINE", score: tankScore, rawLabel: "\(Int(avgTanked / 1000))k"),
             DNAAxis(id: "sup", label: "SUPPORT", score: supScore, rawLabel: "\(Int(avgSupport).formatted())"),
-            DNAAxis(id: "snow", label: "SNOWBALL", score: snowScore, rawLabel: String(format: "%.1f/g", avgSnowballs)),
+            own,
             DNAAxis(id: "kp", label: "KILL PART.", score: kpScore, rawLabel: String(format: "%.0f%%", avgKP)),
             DNAAxis(id: "surv", label: "KDA / SURV", score: survScore, rawLabel: String(format: "%.2f", avgKDA))
         ]
@@ -1314,17 +1566,17 @@ public enum MatchArchiveService {
         // Archetype classification
         let (title, subtitle): (String, String) = {
             if snowScore >= 0.72 && dmgScore >= 0.65 {
-                return ("SNOWBALL EXECUTIONER", "High-tempo engage with lethal Mark/Dash accuracy and heavy damage output.")
+                return ("Snowball hunter", "You open the fights with your snowball, and most of them land.")
             } else if dmgScore >= 0.72 && tankScore < 0.55 {
-                return ("GLASS CANNON CARRY", "Relentless backline DPS — you consistently top the damage charts on the bridge.")
+                return ("Glass cannon", "You deal a lot of damage, mostly from behind everybody else.")
             } else if tankScore >= 0.68 {
-                return ("IMMORTAL FRONTLINE", "Massive damage absorption & self-mitigation — you anchor every teamfight.")
+                return ("Front line", "You take the hits that would have killed the others.")
             } else if supScore >= 0.62 {
-                return ("BRIDGE ENABLER", "High ally healing, shielding, and kill participation — the backbone of your squad.")
+                return ("Guardian", "You heal and shield a lot, and you are there for nearly every kill.")
             } else if kpScore >= 0.72 && survScore >= 0.65 {
-                return ("TACTICAL SKIRMISHER", "Always in the fight without feeding — disciplined KDA and high kill involvement.")
+                return ("Careful fighter", "You are in almost every fight and seldom die in it.")
             } else {
-                return ("CHAOS BRAWLER", "Balanced all-rounder thriving in ARAM: Mayhem's unpredictable augment chaos.")
+                return ("Brawler", "A bit of everything. You take what the game hands you and run with it.")
             }
         }()
 
@@ -1424,6 +1676,7 @@ public enum MatchArchiveService {
 
         return map
             .filter { $0.key != "OTHER" || $0.value.games > 0 }
+            .sorted { $0.key < $1.key }
             .map { role, info in
                 let qualified = info.champs.filter { $0.value.g >= 2 }
                 let pool = qualified.isEmpty ? info.champs : qualified
@@ -1546,35 +1799,20 @@ public enum MatchArchiveService {
     public static func fetchMultiModeMatchesForPlayer(
         lcu: LCUService,
         puuid: String,
-        maxGames: Int = 2000,
+        maxGames: Int = .max,
         onProgress: ((_ scanned: Int, _ found: Int) -> Void)? = nil
     ) async -> (matches: [ArchivedMatch], totalScanned: Int) {
-        var candidateTokens: [String] = []
-        if let sessionToken = try? await lcu.getLeagueSessionToken(), !sessionToken.isEmpty {
-            candidateTokens.append(sessionToken)
-        }
-        if let entitlementsToken = try? await lcu.getEntitlementsAccessToken(),
-           !entitlementsToken.isEmpty,
-           !candidateTokens.contains(entitlementsToken) {
-            candidateTokens.append(entitlementsToken)
-        }
-        let regionInfo = try? await lcu.getRegionLocale()
-        let regionCode = regionInfo?.webRegion ?? regionInfo?.region ?? "EUW1"
-        var candidateBaseURLs = sgpBaseURLs(for: regionCode)
-        for url in await lcu.discoverSGPBaseURLsFromPlatformConfig() where !candidateBaseURLs.contains(url) {
-            candidateBaseURLs.append(url)
-        }
+        let sgp = await discoverSGPContext(lcu: lcu, puuid: puuid)
 
-        if !candidateTokens.isEmpty,
-           let endpoint = await findWorkingSGPEndpoint(baseURLs: candidateBaseURLs, tokens: candidateTokens, puuid: puuid) {
+        if let endpoint = sgp.endpoint {
             var startIndex = 0
             var seenIds: Set<Int64> = []
             var allMatches: [ArchivedMatch] = []
             var totalScanned = 0
             let batchSize = 100
 
-            while startIndex < maxGames && !Task.isCancelled {
-                let reqCount = min(batchSize, maxGames - startIndex)
+            while totalScanned < maxGames && !Task.isCancelled {
+                let reqCount = min(batchSize, maxGames - totalScanned)
                 let page = await fetchSGPPage(
                     baseURL: endpoint.baseURL,
                     puuid: puuid,
@@ -1593,59 +1831,55 @@ public enum MatchArchiveService {
                     let cls = classifyAramMatch(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId, augmentIds: game.augmentIds)
                     let mode = AppGameMode.detect(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId)
                     guard cls.isAram || mode == .summonersRift || mode == .arena else { continue }
-                    allMatches.append(ArchivedMatch(
-                        gameId: game.gameId,
-                        playedAt: game.playedAt,
-                        durationSeconds: game.durationSeconds,
-                        queueId: game.queueId,
-                        gameMode: game.gameMode,
-                        isMayhem: cls.isMayhem,
-                        championId: game.championId,
-                        win: game.win,
-                        kills: game.kills,
-                        deaths: game.deaths,
-                        assists: game.assists,
-                        damageToChampions: game.damageToChampions,
-                        goldEarned: game.goldEarned,
-                        augmentIds: game.augmentIds,
-                        doubleKills: game.doubleKills,
-                        tripleKills: game.tripleKills,
-                        quadraKills: game.quadraKills,
-                        pentaKills: game.pentaKills,
-                        largestMultiKill: game.largestMultiKill,
-                        largestKillingSpree: game.largestKillingSpree,
-                        firstBloodKill: game.firstBloodKill,
-                        totalDamageTaken: game.totalDamageTaken,
-                        damageSelfMitigated: game.damageSelfMitigated,
-                        totalHeal: game.totalHeal,
-                        totalHealsOnTeammates: game.totalHealsOnTeammates,
-                        totalShieldedOnTeammates: game.totalShieldedOnTeammates,
-                        timeCCingOthers: game.timeCCingOthers,
-                        damageToTurrets: game.damageToTurrets,
-                        longestTimeSpentLiving: game.longestTimeSpentLiving,
-                        snowballsHit: game.snowballsHit,
-                        skillshotsHit: game.skillshotsHit,
-                        skillshotsDodged: game.skillshotsDodged,
-                        killParticipation: game.killParticipation,
-                        teamDamagePercentage: game.teamDamagePercentage,
-                        hasRichTelemetry: true,
-                        teammatesRaw: ArchivedMatch.encodeTeammates(game.teammates),
-                        opponentsRaw: ArchivedMatch.encodeTeammates(game.opponents),
-                        lobbySamplesRaw: ArchivedMatch.encodeLobbySamples(game.lobbySamples),
-                        teamPosition: game.teamPosition,
-                        cs: game.cs,
-                        visionScore: game.visionScore,
-                        wardsPlaced: game.wardsPlaced,
-                        placement: game.placement,
-                        subteamId: game.subteamId
-                    ))
+                    allMatches.append(makeArchivedMatch(from: game, isMayhem: cls.isMayhem, includeSocialAndLobby: true))
                 }
 
                 onProgress?(totalScanned, allMatches.count)
                 if newInPage == 0 || page.count < reqCount { break }
                 startIndex += page.count
-                if startIndex < maxGames {
-                    try? await Task.sleep(for: .milliseconds(120))
+                if totalScanned < maxGames {
+                    try? await Task.sleep(for: .milliseconds(110))
+                }
+            }
+
+            // Phase B: Per-queue deep scan (`tag=q_<id>`) for Squad members with > 1,000 matches
+            if maxGames > 100 && !Task.isCancelled {
+                for q in deepScanQueueTags where totalScanned < maxGames && !Task.isCancelled {
+                    var tagStartIndex = 0
+                    var tagEmptyNewStreak = 0
+                    while tagStartIndex < 2000 && totalScanned < maxGames && !Task.isCancelled {
+                        let page = await fetchSGPPage(
+                            baseURL: endpoint.baseURL,
+                            puuid: puuid,
+                            token: endpoint.token,
+                            startIndex: tagStartIndex,
+                            count: batchSize,
+                            queueTag: q.tag
+                        )
+                        if page.isEmpty || Task.isCancelled { break }
+
+                        var newInPage = 0
+                        for game in page {
+                            if !seenIds.insert(game.gameId).inserted { continue }
+                            newInPage += 1
+                            totalScanned += 1
+
+                            let cls = classifyAramMatch(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId, augmentIds: game.augmentIds)
+                            let mode = AppGameMode.detect(queueId: game.queueId, gameMode: game.gameMode, mapId: game.mapId)
+                            guard cls.isAram || mode == .summonersRift || mode == .arena else { continue }
+                            allMatches.append(makeArchivedMatch(from: game, isMayhem: cls.isMayhem, includeSocialAndLobby: true))
+                        }
+
+                        tagStartIndex += page.count
+                        if newInPage > 0 {
+                            tagEmptyNewStreak = 0
+                            onProgress?(totalScanned, allMatches.count)
+                        } else {
+                            tagEmptyNewStreak += 1
+                        }
+                        if page.count < batchSize || tagEmptyNewStreak >= 12 { break }
+                        try? await Task.sleep(for: .milliseconds(110))
+                    }
                 }
             }
             return (allMatches.sorted { $0.playedAt > $1.playedAt }, totalScanned)
@@ -1680,7 +1914,10 @@ public enum MatchArchiveService {
 
     public static func computeRiftOverviewMetrics(_ matches: [ArchivedMatch]) -> RiftOverviewMetrics {
         guard !matches.isEmpty else { return .empty }
-        let sorted = matches.sorted { $0.playedAt > $1.playedAt }
+        let sorted = matches.sorted { lhs, rhs in
+            if lhs.playedAt != rhs.playedAt { return lhs.playedAt > rhs.playedAt }
+            return lhs.gameId > rhs.gameId
+        }
         let wins = sorted.filter(\.win).count
         let totalK = sorted.reduce(0) { $0 + $1.kills }
         let totalD = sorted.reduce(0) { $0 + $1.deaths }
@@ -1723,7 +1960,7 @@ public enum MatchArchiveService {
             let p = m.placement > 0 ? min(max(m.placement, 1), 8) : (m.win ? 2 : 6)
             hist[p - 1] += 1
             if p == 1 { firsts += 1 }
-            if p <= 4 { top4 += 1 }
+            if m.win { top4 += 1 }
             placementSum += p
             placementCount += 1
         }
@@ -1754,12 +1991,12 @@ public enum MatchArchiveService {
                 if !tm.displayName.isEmpty { cur.name = tm.displayName }
                 cur.games += 1
                 if p == 1 { cur.firsts += 1 }
-                if p <= 4 { cur.top4 += 1 }
+                if m.win { cur.top4 += 1 }
                 cur.placeSum += p
                 acc[key] = cur
             }
         }
-        return acc.map { key, v in
+        return acc.sorted { $0.key < $1.key }.map { key, v in
             ArenaDuoStat(
                 puuid: key,
                 displayName: v.name,

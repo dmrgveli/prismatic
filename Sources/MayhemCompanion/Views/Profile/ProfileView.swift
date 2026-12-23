@@ -1,726 +1,278 @@
 import SwiftUI
 
+/// What others see when they open your profile: three tokens, a title, and the picture behind them.
 public struct ProfileView: View {
-    public enum ProfileTab: String, CaseIterable, Identifiable {
-        case tokensAndTitle = "TOKENS & TITLE"
-        case background = "PROFILE BACKGROUND"
-        public var id: String { rawValue }
-    }
+    private enum Tab: String, CaseIterable { case tokens = "Tokens and title", background = "Background" }
 
     @Environment(AppState.self) private var appState
-    @Environment(\.modeAccent) private var modeAccent
-    @Namespace private var profileTabNS
-    @State private var selectedTab: ProfileTab = .tokensAndTitle
-
-    // Direct Token & Title State
+    @Environment(\.pageWidth) private var pageWidth
+    @State private var tab: Tab = .tokens
     @State private var slots: [Int64?] = [nil, nil, nil]
-    @State private var activeSlotIndex: Int = 0
-    @State private var selectedTitleId: String = ""
-    @State private var selectedTitleName: String = ""
-    @State private var tokenSearch: String = ""
-    @State private var tokenTierFilter: String = "ALL"
-    @State private var titleSearch: String = ""
+    @State private var place = 0
+    @State private var titleId = ""
+    @State private var titleName = ""
+    @State private var tokenSearch = ""
+    @State private var rank = "All"
+    @State private var titleSearch = ""
+    @State private var shownTokens = 48
+    @State private var shownTitles = 90
+    @State private var championSearch = ""
+    @State private var championId: Int?
+    @State private var skins: [ChampionSkinInfo] = []
+    @State private var isLoadingSkins = false
+    @State private var skinTask: Task<Void, Never>?
+    @State private var shown = 0
 
-    // Profile Background Skin State
-    @State private var bgChampionSearch: String = ""
-    @State private var bgSelectedChampionId: Int?
-    @State private var bgSkins: [ChampionSkinInfo] = []
-    @State private var isLoadingSkins: Bool = false
-    @State private var focusedSkinIndex: Int = 0
+    #if DEBUG
+    static var startsWithBackground = false
+    #endif
 
-    private let tierFilters = ["ALL", "CHALLENGER", "GRANDMASTER", "MASTER", "DIAMOND", "PLATINUM", "GOLD", "SILVER", "BRONZE", "IRON"]
-
-    public init() {}
+    public init() {
+        #if DEBUG
+        if Self.startsWithBackground { _tab = State(initialValue: .background) }
+        #endif
+    }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            // Top Direct Control Strip
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    tabSwitcher
-                    Spacer(minLength: 8)
-                    topActions
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    tabSwitcher
-                    topActions
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(AppTheme.panel)
-
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-            Group {
-                switch selectedTab {
-                case .tokensAndTitle:
-                    tokensAndTitleEditor
-                case .background:
-                    profileBackgroundPicker
-                }
-            }
-            .id(selectedTab)
-            .transition(.opacity)
-            .animation(.easeOut(duration: 0.16), value: selectedTab)
-        }
-        .background(AppTheme.canvas)
-        .onAppear {
-            syncFromEquippedSummary()
-        }
-        .onChange(of: appState.challengeSummary) { _, _ in
-            syncFromEquippedSummary()
-        }
-    }
-
-    private var tabSwitcher: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(ProfileTab.allCases.enumerated()), id: \.element.id) { idx, tab in
-                SavilleSegmentButton(
-                    tab.rawValue,
-                    isSelected: selectedTab == tab,
-                    accent: modeAccent,
-                    horizontalPadding: 14,
-                    verticalPadding: 7,
-                    namespace: profileTabNS
-                ) {
-                    selectedTab = tab
-                }
-                .fixedSize(horizontal: true, vertical: true)
-                .overlay(alignment: .trailing) {
-                    if idx < ProfileTab.allCases.count - 1 {
-                        Rectangle().fill(AppTheme.hairline).frame(width: 1)
+        TabPages(scope: "profile", tabs: Tab.allCases, tab: $tab, title: { $0.rawValue }, key: tab.rawValue) {
+            EmptyView()
+        } extra: {
+            HStack(spacing: 10) {
+                if tab == .tokens {
+                    Button("Take everything off") {
+                        slots = [nil, nil, nil]
+                        titleId = ""
+                        titleName = ""
+                        Task { await appState.clearAllChallengeTokensAndTitle() }
                     }
+                    .buttonStyle(EditorialOutlineButtonStyle())
+                    .disabled(!appState.isConnected || appState.isApplyingPreset)
+                    Button(appState.isApplyingPreset ? "Saving" : "Save to your profile") {
+                        let ids = slots.compactMap { $0 }
+                        Task { await appState.applyChallengePreset(challengeIds: ids, titleId: titleId, bannerAccent: appState.challengeSummary?.bannerId) }
+                    }
+                    .buttonStyle(EditorialPrimaryButtonStyle())
+                    .disabled(!appState.isConnected || appState.isApplyingPreset || !isChanged)
                 }
-            }
-        }
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-    }
-
-    private var topActions: some View {
-        HStack(spacing: 8) {
-            if selectedTab == .tokensAndTitle {
-                Button("CLEAR ALL") {
-                    slots = [nil, nil, nil]
-                    selectedTitleId = ""
-                    selectedTitleName = ""
-                    Task { await appState.clearAllChallengeTokensAndTitle() }
-                }
-                .buttonStyle(EditorialOutlineButtonStyle(border: AppTheme.crimson.opacity(0.7), foreground: AppTheme.crimson))
-                .disabled(!appState.isConnected || appState.isApplyingPreset)
-
-                Button(appState.isApplyingPreset ? "Applying..." : "Apply Changes") {
-                    let ids = slots.compactMap { $0 }
+                SkinIconButton(.refresh, "Read your profile again") {
                     Task {
-                        await appState.applyChallengePreset(
-                            challengeIds: ids,
-                            titleId: selectedTitleId,
-                            bannerAccent: appState.challengeSummary?.bannerId
-                        )
+                        await appState.refreshChallenges()
+                        await appState.refreshChallengePreferencesData()
                     }
                 }
-                .buttonStyle(EditorialPrimaryButtonStyle())
-                .disabled(!appState.isConnected || appState.isApplyingPreset)
+                .disabled(!appState.isConnected)
             }
+        } page: {
+            switch tab {
+            case .tokens: tokensPage
+            case .background: backgroundPage
+            }
+        }
+        .onAppear(perform: readWorn)
+        .onChange(of: appState.challengeSummary) { readWorn() }
+        .onDisappear { skinTask?.cancel() }
+    }
 
-            Button {
-                Task {
-                    await appState.refreshChallenges()
-                    await appState.refreshChallengePreferencesData()
+    private var isChanged: Bool {
+        let worn = appState.challengeSummary
+        return slots.compactMap { $0 } != Array((worn?.equippedTokenIds ?? []).prefix(3)) || titleId != (worn?.title?.preferenceValue ?? "")
+    }
+
+    private func readWorn() {
+        guard let worn = appState.challengeSummary else { return }
+        let ids = worn.equippedTokenIds
+        slots = (0..<3).map { ids.indices.contains($0) ? ids[$0] : nil }
+        titleId = worn.title?.preferenceValue ?? ""
+        titleName = worn.title?.name ?? ""
+    }
+
+    // MARK: - Tokens and title
+
+    private var tokensPage: some View {
+        let known = Dictionary(appState.challenges.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let favourite = appState.archiveStore.matches.isEmpty ? nil : appState.cachedChampionStatsById.values.max { $0.games < $1.games }?.championId
+        return ArchivePage(spacing: 24) {
+            HeroBanner(champion: (favourite ?? appState.favoriteChampionOrder.first).flatMap { appState.staticData.championsById[$0] }, title: appState.currentSummoner?.gameName ?? "Your profile", height: pageWidth < 860 ? 278 : 322) {
+                Text(titleName.isEmpty ? "No title" : titleName).font(AppTheme.label(20)).foregroundStyle(titleName.isEmpty ? AppTheme.inkSecondary : AppTheme.accent).lineLimit(1).contentTransition(.opacity)
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(0..<3, id: \.self) { i in
+                        TokenPlace(number: i + 1, challenge: slots[i].flatMap { known[$0] }, isTaken: slots[i] != nil, isPicked: place == i) { withAnimation(AppTheme.skin.select) { place = i } } clear: { withAnimation(AppTheme.skin.arrive) { slots[i] = nil } }
+                    }
                 }
-            } label: {
-                Image(systemName: "arrow.clockwise")
             }
-            .buttonStyle(EditorialOutlineButtonStyle())
-            .disabled(!appState.isConnected)
+            if !appState.isConnected {
+                HStack(spacing: 12) {
+                    SkinGlyph(.warning, size: 18).foregroundStyle(AppTheme.accent)
+                    Text("The League client is closed. Open it to read your tokens and titles and to save a change.").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkPrimary)
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
+                .skinPlate(AppTheme.surface)
+            }
+            tokenPicker
+            titlePicker
         }
     }
 
-    // MARK: - 1) Direct Tokens & Title Editor
-
-    private var tokensAndTitleEditor: some View {
-        let challengeById = Dictionary(uniqueKeysWithValues: appState.challenges.map { ($0.id, $0) })
-
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                // 3 Direct Token Slots
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        EditorialLabel("EQUIPPED TOKENS (CLICK SLOT TO ASSIGN OR × TO REMOVE)")
-                        Spacer()
-                        Button("CLEAR TOKENS ONLY") {
-                            slots = [nil, nil, nil]
-                            Task {
-                                await appState.applyChallengePreset(
-                                    challengeIds: [],
-                                    titleId: selectedTitleId,
-                                    bannerAccent: appState.challengeSummary?.bannerId
-                                )
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(AppTheme.crimson)
-                        .disabled(!appState.isConnected)
-                    }
-
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 10)], spacing: 10) {
-                        ForEach(0..<3, id: \.self) { idx in
-                            tokenSlotCard(index: idx, challengeById: challengeById)
-                        }
-                    }
-                }
-
-                // Token Picker for Active Slot
-                tokenPickerSection
-
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-                // Direct Title Picker
-                titlePickerSection
-            }
-            .padding(18)
+    private var tokenPicker: some View {
+        let own = appState.challenges.filter { LCUChallenge.tierRank($0.currentLevel) > 0 }
+        let ranks = ["All"] + ChallengeRank.all.reversed().filter { level in own.contains { ($0.currentLevel ?? "").uppercased() == level } }.map(AppTheme.sentenceCase)
+        let list = own.filter { challenge in
+            (rank == "All" || (challenge.currentLevel ?? "").caseInsensitiveCompare(rank) == .orderedSame) && (tokenSearch.isEmpty || challenge.name.localizedCaseInsensitiveContains(tokenSearch) || (challenge.descriptionShort ?? "").localizedCaseInsensitiveContains(tokenSearch))
+        }.sorted { a, b in
+            let x = LCUChallenge.tierRank(a.currentLevel), y = LCUChallenge.tierRank(b.currentLevel)
+            return x != y ? x > y : a.name < b.name
         }
-    }
-
-    private func tokenSlotCard(index: Int, challengeById: [Int64: LCUChallenge]) -> some View {
-        let isSelected = activeSlotIndex == index
-        let cid = slots[index]
-        let ch = cid.flatMap { challengeById[$0] }
-
-        return Button {
-            activeSlotIndex = index
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("SLOT 0\(index + 1)")
-                        .font(.system(size: 10, weight: .black, design: .monospaced))
-                        .foregroundStyle(isSelected ? modeAccent : AppTheme.inkMuted)
-                    Spacer()
-                    if cid != nil {
-                        Button {
-                            slots[index] = nil
-                        } label: {
-                            Text("×")
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundStyle(AppTheme.crimson)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if let ch {
-                    Text(ch.name.uppercased())
-                        .font(.system(size: 12, weight: .black))
-                        .foregroundStyle(AppTheme.inkPrimary)
-                        .lineLimit(1)
-                    Text(ch.currentLevel ?? "UNLOCKED")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(modeAccent)
-                } else if let cid {
-                    Text("TOKEN #\(cid)")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkPrimary)
-                } else {
-                    Text("EMPTY")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkMuted)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
-            .background(isSelected ? modeAccent.opacity(0.07) : AppTheme.panel)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(isSelected ? modeAccent : AppTheme.hairlineStrong, lineWidth: isSelected ? 1.5 : 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var tokenPickerSection: some View {
-        let unlockedTokens = appState.challenges.filter { ch in
-            let level = (ch.currentLevel ?? "NONE").uppercased()
-            guard level != "NONE" && !level.isEmpty else { return false }
-            if tokenTierFilter != "ALL" && level != tokenTierFilter { return false }
-            if !tokenSearch.isEmpty {
-                return ch.name.localizedCaseInsensitiveContains(tokenSearch)
-                    || (ch.descriptionShort ?? "").localizedCaseInsensitiveContains(tokenSearch)
-            }
-            return true
-        }
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                EditorialLabel("ASSIGN TOKEN TO SLOT 0\(activeSlotIndex + 1)", color: modeAccent)
-                Spacer()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption2)
-                        .foregroundStyle(AppTheme.inkMuted)
-                    TextField("SEARCH UNLOCKED TOKENS...", text: $tokenSearch)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: 220)
-                .background(AppTheme.surface)
-                .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(tierFilters, id: \.self) { tier in
-                        let selected = tokenTierFilter == tier
-                        Button {
-                            tokenTierFilter = tier
-                        } label: {
-                            Text(tier)
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(selected ? AppTheme.canvas : AppTheme.inkSecondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3.5)
-                                .background(selected ? AppTheme.inkPrimary : AppTheme.surface)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            if unlockedTokens.isEmpty {
-                Text(appState.challenges.isEmpty
-                     ? "Connect League Client to load your unlocked tokens."
-                     : "No unlocked tokens match your filter.")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.inkMuted)
+        return VStack(alignment: .leading, spacing: 12) {
+            FilterLine(hint: "Search tokens", search: $tokenSearch, title: "A token for the \(["first", "second", "third"][place]) place") { SkinTabs(ranks, selection: $rank, padding: 9, folds: true) { $0 } }
+            if list.isEmpty {
+                NothingFound(title: own.isEmpty ? "No tokens here yet" : "No such token", hint: own.isEmpty ? "Your challenges are read from the League client." : "None of your tokens fits these filters.", action: own.isEmpty ? nil : ("Show every token", { tokenSearch = ""; rank = "All" }))
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), spacing: 8)], spacing: 8) {
-                    ForEach(unlockedTokens.prefix(42)) { ch in
-                        let equipped = slots.contains(ch.id)
-                        Button {
-                            slots[activeSlotIndex] = ch.id
-                        } label: {
-                            HStack(spacing: 6) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(ch.name)
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(AppTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Text(ch.currentLevel ?? "")
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(AppTheme.inkSecondary)
-                                }
-                                Spacer(minLength: 4)
-                                if equipped {
-                                    Text("✓")
-                                        .font(.system(size: 11, weight: .black, design: .monospaced))
-                                        .foregroundStyle(modeAccent)
-                                }
-                            }
-                            .padding(8)
-                            .background(AppTheme.panel)
-                            .overlay(Rectangle().strokeBorder(equipped ? modeAccent : AppTheme.hairline, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 236), spacing: 14)], spacing: 0) {
+                    ForEach(list.prefix(shownTokens)) { challenge in
+                        PickTile(title: challenge.name, note: ChallengeRank.title(challenge.currentLevel), isPicked: slots.contains(challenge.id)) { withAnimation(AppTheme.skin.arrive) { wear(challenge.id) } } face: { ChallengeCrest(level: challenge.currentLevel, size: 42) }
                     }
                 }
+                .padding(10)
+                .skinPlate(AppTheme.panel, clips: false, isLong: true)
+                if list.count > shownTokens { Button("Show all \(list.count) tokens") { withAnimation(AppTheme.skin.arrive) { shownTokens = .max } }.buttonStyle(EditorialOutlineButtonStyle()).controlSize(.large).frame(maxWidth: .infinity) }
             }
         }
     }
 
-    private var titlePickerSection: some View {
-        let filteredTitles = appState.unlockedTitles.filter { t in
-            titleSearch.isEmpty || t.name.localizedCaseInsensitiveContains(titleSearch)
-        }
+    /// Puts a token into the chosen place. One that is already worn changes places with it.
+    private func wear(_ id: Int64) {
+        if let other = slots.firstIndex(of: id), other != place { slots[other] = slots[place] }
+        slots[place] = id
+        if let empty = slots.firstIndex(of: nil) { place = empty }
+    }
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                EditorialLabel("UNLOCKED TITLES")
-                if !selectedTitleName.isEmpty {
-                    EditorialTag(selectedTitleName, color: modeAccent)
-                } else {
-                    EditorialTag("NO TITLE", color: AppTheme.inkMuted)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption2)
-                        .foregroundStyle(AppTheme.inkMuted)
-                    TextField("SEARCH TITLES...", text: $titleSearch)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: 220)
-                .background(AppTheme.surface)
-                .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-            }
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 8)], spacing: 8) {
-                Button {
-                    selectedTitleId = ""
-                    selectedTitleName = ""
-                } label: {
-                    HStack {
-                        Text("NO TITLE (REMOVE)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(selectedTitleId.isEmpty ? modeAccent : AppTheme.crimson)
-                        Spacer()
-                        if selectedTitleId.isEmpty {
-                            Text("✓")
-                                .font(.system(size: 10, weight: .black, design: .monospaced))
-                                .foregroundStyle(modeAccent)
-                        }
+    private var titlePicker: some View {
+        let list = appState.unlockedTitles.filter { titleSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(titleSearch) }.sorted { $0.name < $1.name }
+        return VStack(alignment: .leading, spacing: 12) {
+            FilterLine(hint: "Search titles", search: $titleSearch, title: "A title under your name") { EmptyView() }
+            if appState.unlockedTitles.isEmpty {
+                NothingFound(title: "No titles here yet", hint: "The titles you have earned are read from the League client.", action: nil)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 204), spacing: 14)], spacing: 0) {
+                    if titleSearch.isEmpty { PickTile(title: "No title", isPicked: titleId.isEmpty) { withAnimation(AppTheme.skin.arrive) { titleId = ""; titleName = "" } } }
+                    ForEach(list.prefix(shownTitles)) { title in
+                        PickTile(title: title.name, isPicked: !title.preferenceValue.isEmpty && titleId == title.preferenceValue) { withAnimation(AppTheme.skin.arrive) { titleId = title.preferenceValue; titleName = title.name } }
                     }
-                    .padding(8)
-                    .background(AppTheme.panel)
-                    .overlay(Rectangle().strokeBorder(selectedTitleId.isEmpty ? modeAccent : AppTheme.hairline, lineWidth: 1))
                 }
-                .buttonStyle(.plain)
-
-                ForEach(filteredTitles.prefix(80)) { title in
-                    let isSelected = selectedTitleId == title.preferenceValue && !title.preferenceValue.isEmpty
-                    Button {
-                        selectedTitleId = title.preferenceValue
-                        selectedTitleName = title.name
-                    } label: {
-                        HStack {
-                            Text(title.name)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(AppTheme.inkPrimary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            if isSelected {
-                                Text("✓")
-                                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                                    .foregroundStyle(modeAccent)
-                            }
-                        }
-                        .padding(8)
-                        .background(AppTheme.panel)
-                        .overlay(Rectangle().strokeBorder(isSelected ? modeAccent : AppTheme.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                }
+                .padding(10)
+                .skinPlate(AppTheme.panel, clips: false, isLong: true)
+                if list.count > shownTitles { Button("Show all \(list.count) titles") { withAnimation(AppTheme.skin.arrive) { shownTitles = .max } }.buttonStyle(EditorialOutlineButtonStyle()).controlSize(.large).frame(maxWidth: .infinity) }
             }
         }
     }
 
-    // MARK: - 2) Profile Background Skin Splash Picker (Any Skin, Even Unowned)
+    // MARK: - Background
 
-    private var profileBackgroundPicker: some View {
-        let champs = appState.staticData.allChampionsSorted.filter {
-            bgChampionSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(bgChampionSearch)
+    private var champions: [ChampionSummary] {
+        let stats = appState.cachedChampionStatsById
+        return appState.staticData.allChampionsSorted.filter { championSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(championSearch) }.sorted { a, b in
+            let x = stats[a.id]?.games ?? 0, y = stats[b.id]?.games ?? 0
+            return x != y ? x > y : a.name < b.name
         }
-        let activeChamp = champs.first { $0.id == bgSelectedChampionId } ?? champs.first
+    }
 
+    private var backgroundPage: some View {
+        let list = champions, current = appState.staticData.championsById[championId ?? list.first?.id ?? 0]
         return GeometryReader { geo in
-            let isCompact = geo.size.width < 760
-            let listWidth = min(max(geo.size.width * 0.28, 210), 270)
-
+            let isNarrow = geo.size.width < 780
             Group {
-                if isCompact {
+                if isNarrow {
                     VStack(spacing: 0) {
-                        bgChampionList(champs: champs, activeId: activeChamp?.id)
-                            .frame(height: 200)
-                        Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                        bgSkinsGrid(champ: activeChamp)
+                        VStack(spacing: 10) {
+                            SkinField("Search champions", text: $championSearch)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(spacing: 8) { ForEach(list) { champion in Button { pick(champion.id) } label: { ChampionAvatarView(champion: champion, size: 48, borderColor: champion.id == current?.id ? AppTheme.accent : nil) }.buttonStyle(PressStyle()).help(champion.name) } }.padding(4)
+                            }
+                            .frame(height: 58)
+                        }
+                        .padding(14)
+                        skinsPage(current, room: geo.size.width)
                     }
                 } else {
-                    HStack(spacing: 0) {
-                        bgChampionList(champs: champs, activeId: activeChamp?.id)
-                            .frame(width: listWidth)
-                        Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                        bgSkinsGrid(champ: activeChamp)
-                    }
-                }
-            }
-            .onAppear {
-                if let first = activeChamp, bgSkins.isEmpty {
-                    loadSkins(for: first.id)
-                }
-            }
-        }
-    }
-
-    private func bgChampionList(champs: [ChampionSummary], activeId: Int?) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption2)
-                    .foregroundStyle(AppTheme.inkMuted)
-                TextField("SEARCH CHAMPION...", text: $bgChampionSearch)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-            }
-            .padding(10)
-            .background(AppTheme.surface)
-            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(champs) { champ in
-                        let isSelected = activeId == champ.id
-                        Button {
-                            bgSelectedChampionId = champ.id
-                            loadSkins(for: champ.id)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Rectangle()
-                                    .fill(isSelected ? modeAccent : Color.clear)
-                                    .frame(width: 3, height: 30)
-                                ChampionAvatarView(champion: champ, size: 28, monochrome: !isSelected)
-                                Text(champ.name.uppercased())
-                                    .font(.system(size: 11, weight: isSelected ? .black : .semibold))
-                                    .foregroundStyle(isSelected ? AppTheme.inkPrimary : AppTheme.inkSecondary)
-                                    .lineLimit(1)
-                                Spacer()
+                    HStack(alignment: .top, spacing: 0) {
+                        VStack(spacing: 10) {
+                            SkinField("Search champions", text: $championSearch)
+                            ScrollView {
+                                LazyVStack(spacing: 0) { ForEach(list) { champion in PickTile(title: champion.name, isPicked: champion.id == current?.id) { pick(champion.id) } face: { ChampionAvatarView(champion: champion, size: 34) } } }
                             }
-                            .padding(.trailing, 10)
-                            .padding(.vertical, 6)
-                            .background(isSelected ? AppTheme.surface : Color.clear)
-                            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-                            .contentShape(Rectangle())
+                            .padding(.vertical, 5)
+                            .skinPlate(AppTheme.panel)
                         }
-                        .buttonStyle(.plain)
+                        .frame(width: 244)
+                        .padding(EdgeInsets(top: 8, leading: 20, bottom: 20, trailing: 0))
+                        skinsPage(current, room: geo.size.width - 264)
                     }
                 }
             }
         }
-        .background(AppTheme.panel)
+        .onAppear { if skins.isEmpty, let first = current { pick(first.id) } }
     }
 
-    private func bgSkinsGrid(champ: ChampionSummary?) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    EditorialLabel("PROFILE BACKGROUND SPLASH (WORKS EVEN FOR UNOWNED SKINS)", color: modeAccent)
-                    Text((champ?.name ?? "SELECT CHAMPION").uppercased())
-                        .font(.system(size: 24, weight: .black))
-                        .foregroundStyle(AppTheme.inkPrimary)
-                }
-                Spacer()
-                if isLoadingSkins {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .padding(18)
-            .background(AppTheme.panel)
-
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // ObsidianUI Split-Showcase / Parallax Hero Stage for Focused Skin
-                    if !bgSkins.isEmpty {
-                        let safeIndex = min(max(focusedSkinIndex, 0), bgSkins.count - 1)
-                        let activeSkin = bgSkins[safeIndex]
-
-                        ZStack(alignment: .bottomLeading) {
-                            CachedRemoteImage(url: activeSkin.splashURL) {
-                                Rectangle().fill(AppTheme.surface)
-                            }
-                            .id(activeSkin.id)
-                            .frame(height: 230)
+    private func skinsPage(_ champion: ChampionSummary?, room: CGFloat) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if skins.isEmpty {
+                    if isLoadingSkins {
+                        SkinSpinner(size: 40).frame(maxWidth: .infinity, minHeight: 320)
+                    } else {
+                        NothingFound(title: "No pictures came back", hint: "The splash art of \(champion?.name ?? "this champion") could not be loaded.", action: champion.map { one in ("Try again", { pick(one.id) }) })
+                    }
+                } else {
+                    let i = min(max(shown, 0), skins.count - 1), skin = skins[i]
+                    VStack(alignment: .leading, spacing: 14) {
+                        SkinArt(champion: nil, framing: .scene, url: skin.splashURL, isPlain: true)
+                            .id(skin.id)
+                            .transition(AppTheme.skin.reveal)
+                            .frame(height: min(430, room * 0.46))
                             .frame(maxWidth: .infinity)
                             .clipped()
-                            .transition(.opacity)
-                            .animation(.easeOut(duration: 0.2), value: activeSkin.id)
-
-                            // Matte bottom scrim for legible overlay typography
-                            Rectangle()
-                                .fill(Color.black.opacity(0.68))
-                                .frame(height: 66)
-
-                            HStack(alignment: .center, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 8) {
-                                        EditorialTag(String(format: "%02d / %02d", safeIndex + 1, bgSkins.count), color: modeAccent)
-                                        Text("SPLASH SHOWCASE")
-                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(AppTheme.inkMuted)
-                                    }
-                                    ObsidianFlipText(
-                                        activeSkin.name.uppercased(),
-                                        font: .system(size: 17, weight: .black),
-                                        color: AppTheme.inkPrimary,
-                                        tracking: 0.2
-                                    )
-                                }
-
-                                Spacer()
-
-                                HStack(spacing: 6) {
-                                    Button {
-                                        withAnimation(.easeOut(duration: 0.18)) {
-                                            focusedSkinIndex = (safeIndex - 1 + bgSkins.count) % bgSkins.count
-                                        }
-                                    } label: {
-                                        Image(systemName: "chevron.left")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(AppTheme.inkPrimary)
-                                            .frame(width: 28, height: 28)
-                                            .background(AppTheme.panel)
-                                            .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        withAnimation(.easeOut(duration: 0.18)) {
-                                            focusedSkinIndex = (safeIndex + 1) % bgSkins.count
-                                        }
-                                    } label: {
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(AppTheme.inkPrimary)
-                                            .frame(width: 28, height: 28)
-                                            .background(AppTheme.panel)
-                                            .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button("SET AS PROFILE BACKGROUND") {
-                                        Task {
-                                            await appState.setProfileBackground(skinId: activeSkin.id, skinName: activeSkin.name)
-                                        }
-                                    }
-                                    .buttonStyle(EditorialPrimaryButtonStyle())
-                                    .disabled(!appState.isConnected || appState.isApplyingPreset)
-                                }
+                            .cardEdge(AppTheme.accent)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(skin.name).font(AppTheme.title(27)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1).minimumScaleFactor(0.6)
+                                Text("Picture \(i + 1) of \(skins.count). It also works with skins you do not own.").font(AppTheme.font(14)).foregroundStyle(AppTheme.inkSecondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                        }
-                        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-                    }
-
-                    // ObsidianUI `parallax-slider` Horizontal Skin Splash Strip (Live Opposite-Direction Image Drift)
-                    if bgSkins.count > 1 {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                EditorialLabel("PARALLAX SPLASH SLIDER", color: modeAccent)
-                                Spacer()
-                                Text("SCROLL OR CLICK ANY SKIN TO FOCUS")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkMuted)
-                            }
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(Array(bgSkins.enumerated()), id: \.element.id) { idx, skin in
-                                        let isFocused = idx == min(max(focusedSkinIndex, 0), bgSkins.count - 1)
-                                        Button {
-                                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                                focusedSkinIndex = idx
-                                            }
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 0) {
-                                                GeometryReader { cardGeo in
-                                                    let minX = cardGeo.frame(in: .global).minX
-                                                    let drift = max(min((minX - 420.0) * -0.10, 26.0), -26.0)
-                                                    CachedRemoteImage(url: skin.splashURL) {
-                                                        Rectangle().fill(AppTheme.surface)
-                                                    }
-                                                    .scaleEffect(1.22)
-                                                    .offset(x: drift)
-                                                    .frame(width: cardGeo.size.width, height: cardGeo.size.height)
-                                                    .clipped()
-                                                }
-                                                .frame(width: 260, height: 146)
-
-                                                HStack(spacing: 8) {
-                                                    Text(skin.name.uppercased())
-                                                        .font(.system(size: 10.5, weight: .bold))
-                                                        .foregroundStyle(isFocused ? modeAccent : AppTheme.inkPrimary)
-                                                        .lineLimit(1)
-                                                    Spacer(minLength: 4)
-                                                    Button("SET") {
-                                                        Task {
-                                                            await appState.setProfileBackground(skinId: skin.id, skinName: skin.name)
-                                                        }
-                                                    }
-                                                    .buttonStyle(EditorialPrimaryButtonStyle())
-                                                    .disabled(!appState.isConnected || appState.isApplyingPreset)
-                                                }
-                                                .padding(8)
-                                                .background(AppTheme.panel)
-                                            }
-                                            .frame(width: 260)
-                                            .overlay(Rectangle().strokeBorder(isFocused ? modeAccent : AppTheme.hairlineStrong, lineWidth: isFocused ? 1.5 : 1))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.vertical, 2)
-                            }
+                            Spacer(minLength: 8)
+                            SkinIconButton(.left, "The one before", size: 34) { step(-1) }.keyboardShortcut(.leftArrow, modifiers: [])
+                            SkinIconButton(.right, "The next one", size: 34) { step(1) }.keyboardShortcut(.rightArrow, modifiers: [])
+                            Button(appState.isApplyingPreset ? "Saving" : "Put it behind your profile") { Task { await appState.setProfileBackground(skinId: skin.id, skinName: skin.name) } }
+                                .buttonStyle(EditorialPrimaryButtonStyle())
+                                .disabled(!appState.isConnected || appState.isApplyingPreset)
+                                .help(appState.isConnected ? "Change the background of your profile" : "Open the League client first")
                         }
                     }
-
-                    // Cached Skin Thumbnail Grid
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), spacing: 10)], spacing: 10) {
-                        ForEach(Array(bgSkins.enumerated()), id: \.element.id) { idx, skin in
-                            let isFocused = idx == min(max(focusedSkinIndex, 0), max(bgSkins.count - 1, 0))
-                            VStack(alignment: .leading, spacing: 0) {
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.18)) {
-                                        focusedSkinIndex = idx
-                                    }
-                                } label: {
-                                    CachedRemoteImage(url: skin.splashURL) {
-                                        Rectangle().fill(AppTheme.surface)
-                                    }
-                                    .frame(height: 110)
-                                    .frame(maxWidth: .infinity)
-                                    .clipped()
-                                }
-                                .buttonStyle(.plain)
-
-                                HStack(spacing: 8) {
-                                    Text(skin.name.uppercased())
-                                        .font(.system(size: 10.5, weight: .bold))
-                                        .foregroundStyle(isFocused ? modeAccent : AppTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Button("SET") {
-                                        Task {
-                                            await appState.setProfileBackground(skinId: skin.id, skinName: skin.name)
-                                        }
-                                    }
-                                    .buttonStyle(EditorialPrimaryButtonStyle())
-                                    .disabled(!appState.isConnected || appState.isApplyingPreset)
-                                }
-                                .padding(8)
-                                .background(AppTheme.panel)
-                            }
-                            .overlay(Rectangle().strokeBorder(isFocused ? modeAccent : AppTheme.hairlineStrong, lineWidth: isFocused ? 1.5 : 1))
-                        }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 212), spacing: 16)], spacing: 16) {
+                        ForEach(Array(skins.enumerated()), id: \.element.id) { n, one in SplashTile(skin: one, isPicked: n == i) { withAnimation(AppTheme.skin.arrive) { shown = n } } }
                     }
                 }
-                .padding(18)
+            }
+            .padding(EdgeInsets(top: 8, leading: 20, bottom: 28, trailing: 20))
+        }
+    }
+
+    private func step(_ by: Int) {
+        guard !skins.isEmpty else { return }
+        withAnimation(AppTheme.skin.arrive) { shown = (shown + by + skins.count) % skins.count }
+    }
+
+    private func pick(_ id: Int) {
+        championId = id
+        skinTask?.cancel()
+        isLoadingSkins = true
+        skinTask = Task {
+            let loaded = await appState.fetchChampionSkins(championId: id)
+            guard !Task.isCancelled else { return }
+            withAnimation(AppTheme.skin.arrive) {
+                shown = 0
+                skins = loaded
+                isLoadingSkins = false
             }
         }
-    }
-
-    private func loadSkins(for championId: Int) {
-        isLoadingSkins = true
-        focusedSkinIndex = 0
-        Task {
-            let loaded = await appState.fetchChampionSkins(championId: championId)
-            self.bgSkins = loaded
-            self.isLoadingSkins = false
-        }
-    }
-
-    private func syncFromEquippedSummary() {
-        guard let summary = appState.challengeSummary else { return }
-        let ids = summary.equippedTokenIds
-        slots = [
-            ids.indices.contains(0) ? ids[0] : nil,
-            ids.indices.contains(1) ? ids[1] : nil,
-            ids.indices.contains(2) ? ids[2] : nil
-        ]
-        selectedTitleId = summary.title?.preferenceValue ?? ""
-        selectedTitleName = summary.title?.name ?? ""
     }
 }

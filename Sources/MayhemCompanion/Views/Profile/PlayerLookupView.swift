@@ -1,883 +1,382 @@
 import SwiftUI
 
+/// Another player: rank, form, champions and how the two of you have met.
 public struct PlayerLookupView: View {
-    @Environment(AppState.self) private var appState
-    @Environment(\.modeAccent) private var modeAccent
+    private struct Meetings { var together = 0, wonTogether = 0, against = 0, wonAgainst = 0 }
 
-    @State private var queryText: String = ""
-    @State private var isSearching: Bool = false
-    @State private var isLoadingFullHistory: Bool = false
-    @State private var historyProgressText: String? = nil
-    @State private var historyTask: Task<Void, Never>? = nil
-    @State private var visibleMatchLimit: Int = 25
-    @State private var errorMessage: String? = nil
-    @State private var report: PlayerLookupReport? = nil
-    @State private var mayhemOnly: Bool = true
-    @State private var rankedOnly: Bool = false
-    @State private var recentQueries: [String] = []
+    @Environment(AppState.self) private var appState
+    @Environment(\.pageWidth) private var pageWidth
+    @State private var query = ""
+    @State private var isSearching = false
+    @State private var isLoadingHistory = false
+    @State private var progress: String?
+    @State private var historyTask: Task<Void, Never>?
+    @State private var shown = 25
+    @State private var problem: String?
+    @State private var report: PlayerLookupReport?
+    @State private var mayhemOnly = true
+    @State private var rankedOnly = false
+    @State private var recent: [String] = []
+    @State private var lookupTask: Task<Void, Never>?
+    @State private var meetings: (puuid: String, count: Int, value: Meetings)?
 
     public init() {}
 
+    private var key: String { isSearching ? "searching" : "\(report?.summoner.puuid ?? "start")-\(appState.selectedMode.rawValue)" }
+
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                searchHeaderPanel
-
-                if let errorMessage {
-                    HStack(spacing: 10) {
-                        EditorialTag("NOT FOUND", color: AppTheme.crimson, filled: true)
-                        Text(errorMessage)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(AppTheme.inkPrimary)
-                        Spacer()
-                    }
-                    .padding(12)
-                    .background(AppTheme.panel)
-                    .overlay(Rectangle().strokeBorder(AppTheme.crimson.opacity(0.6), lineWidth: 1))
+        let _ = EntranceClock.show(key, in: "lookup")
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    homeButton
+                    field
+                    recentNames
+                    Spacer(minLength: 8)
+                    squadButton
                 }
-
-                if isSearching {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        EditorialLabel("LOOKING UP PLAYER VIA LEAGUE CLIENT & SGP...", color: modeAccent)
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 12) {
+                        homeButton
+                        Spacer(minLength: 0)
+                        squadButton
                     }
-                    .padding(18)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AppTheme.panel)
-                    .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-                } else if let report {
-                    playerReportBody(report)
-                } else {
-                    quickSuggestionsPanel
+                    field
                 }
             }
-            .padding(18)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .skinStrip()
+            ZStack {
+                Group {
+                    if isSearching {
+                        EmptyStage("Looking for \(query)", message: "Asking the League client.") { SkinSpinner(size: 36) }.frame(maxHeight: .infinity)
+                    } else if let report {
+                        reportPage(report)
+                    } else {
+                        startPage
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .id(key)
+                .transition(AppTheme.skin.turn)
+            }
+            .animation(AppTheme.skin.turnTiming, value: key)
+            .clipShape(Rectangle())
         }
-        .background(AppTheme.canvas)
+        .skinGround()
         .onAppear {
-            if report == nil, let existing = appState.inspectedPlayerReport {
-                report = existing
-                queryText = existing.summoner.riotIdDisplay
-            }
-            consumePendingGlobalLookup()
+            follow()
+            takeRequest()
+            countMeetings()
         }
-        .onChange(of: appState.pendingPlayerLookupQuery) { _, _ in
-            consumePendingGlobalLookup()
-        }
+        .onChange(of: appState.pendingPlayerLookupQuery) { takeRequest() }
+        .onChange(of: appState.inspectedPlayerReport?.summoner.puuid) { follow(); countMeetings() }
+        .onChange(of: appState.archiveStore.matches.count) { countMeetings() }
         .onDisappear {
             historyTask?.cancel()
             historyTask = nil
-            isLoadingFullHistory = false
+            lookupTask?.cancel()
+            lookupTask = nil
+            isLoadingHistory = false
         }
     }
 
-    private func consumePendingGlobalLookup() {
-        guard let pending = appState.pendingPlayerLookupQuery else { return }
-        let trimmed = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+    // MARK: - Asking
+
+    private func follow() {
+        guard let known = appState.inspectedPlayerReport, known.summoner.puuid != report?.summoner.puuid else { return }
+        report = known
+        query = known.summoner.riotIdDisplay
+    }
+
+    private func takeRequest() {
+        guard let wish = appState.pendingPlayerLookupQuery else { return }
         appState.pendingPlayerLookupQuery = nil
-        guard !trimmed.isEmpty else { return }
-        queryText = trimmed
-        Task { await performLookup(trimmed) }
+        look(wish)
     }
 
-    private var searchHeaderPanel: some View {
-        HStack(spacing: 10) {
-            Button {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    appState.exitPlayerInspection()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "house.fill")
-                        .font(.system(size: 10.5, weight: .bold))
-                    Text("Go Home")
-                }
-            }
-            .buttonStyle(EditorialPrimaryButtonStyle())
-
-            if !recentQueries.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text("Recent:")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(AppTheme.inkMuted)
-                        ForEach(recentQueries, id: \.self) { q in
-                            Button(q) {
-                                queryText = q
-                                Task { await performLookup(q) }
-                            }
-                            .buttonStyle(EditorialOutlineButtonStyle())
-                        }
-                    }
-                }
-            } else {
-                Text("Switch ARAM / RIFT / ARENA above to inspect this player across modes.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(AppTheme.inkSecondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 8)
-
-            if let rep = report {
-                let riotId = rep.summoner.riotIdDisplay
-                let alreadyInSquad = appState.squadRiotIds.contains { $0.caseInsensitiveCompare(riotId) == .orderedSame }
-                Button(alreadyInSquad ? "In Squad" : "Add to Squad") {
-                    appState.addSquadMember(riotId)
-                }
-                .buttonStyle(EditorialOutlineButtonStyle(border: alreadyInSquad ? AppTheme.hairline : modeAccent.opacity(0.8), foreground: alreadyInSquad ? AppTheme.inkMuted : modeAccent))
-                .disabled(alreadyInSquad)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .editorialPanel()
+    private func look(_ raw: String) {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        query = name
+        lookupTask?.cancel()
+        lookupTask = Task { await search(name) }
     }
 
-    private var quickSuggestionsPanel: some View {
-        let topTeammates = MatchArchiveService.aggregateByTeammate(
-            appState.archiveStore.matches,
-            friends: appState.friends
-        )
-        .filter { $0.displayName.contains("#") }
-        .prefix(8)
-
-        return VStack(alignment: .leading, spacing: 12) {
-            EditorialLabel("FREQUENT TEAMMATES & FRIENDS", color: AppTheme.inkSecondary)
-            if topTeammates.isEmpty {
-                Text("Type any player's Riot ID (Name#Tag) above to inspect their Ranked tier, Top Masteries, recent ARAM: Mayhem stats, and your personal Head-to-Head record.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(AppTheme.inkSecondary)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 260), spacing: 8)], spacing: 8) {
-                    ForEach(Array(topTeammates)) { tm in
-                        Button {
-                            queryText = tm.displayName
-                            Task { await performLookup(tm.displayName) }
-                        } label: {
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(tm.displayName)
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundStyle(AppTheme.inkPrimary)
-                                        .lineLimit(1)
-                                    Text(String(format: "%dG WITH YOU • %.0f%% WR", tm.games, tm.winRate))
-                                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(tm.winRate >= 50 ? modeAccent : AppTheme.inkSecondary)
-                                }
-                                Spacer()
-                            }
-                            .padding(10)
-                            .background(AppTheme.surface)
-                            .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!appState.isConnected)
-                    }
-                }
-            }
+    private func search(_ name: String) async {
+        historyTask?.cancel()
+        historyTask = nil
+        isLoadingHistory = false
+        progress = nil
+        shown = 25
+        isSearching = true
+        problem = nil
+        defer { isSearching = false }
+        do {
+            let found = try await appState.lookupPlayer(query: name)
+            guard !Task.isCancelled else { return }
+            report = found
+            countMeetings()
+            let known = found.summoner.riotIdDisplay
+            recent.removeAll { $0.caseInsensitiveCompare(known) == .orderedSame }
+            recent = Array(([known] + recent).prefix(5))
+        } catch {
+            guard !Task.isCancelled else { return }
+            report = nil
+            meetings = nil
+            problem = "Nobody called \(name) was found in your region. Write the name together with the tag, for example Name#EUW."
         }
-        .padding(16)
-        .background(AppTheme.panel)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 
-    private func playerReportBody(_ rep: PlayerLookupReport) -> some View {
-        let mode = appState.selectedMode
-        let modeMatches: [ArchivedMatch] = {
-            switch mode {
-            case .aram:
-                let aramAll = rep.recentMatches.filter(\.isAramMode)
-                let mayhem = aramAll.filter(\.isMayhem)
-                return mayhemOnly && !mayhem.isEmpty ? mayhem : aramAll
-            case .summonersRift:
-                let srAll = rep.recentMatches.filter(\.isSummonersRift)
-                if rankedOnly {
-                    return srAll.filter { $0.queueId == 420 || $0.queueId == 440 }
-                }
-                return srAll
-            case .arena:
-                return rep.recentMatches.filter(\.isArena)
+    private func readHistory(of report: PlayerLookupReport) {
+        historyTask?.cancel()
+        isLoadingHistory = true
+        progress = "Reading the match history"
+        historyTask = Task { @MainActor in
+            let whole = await appState.loadFullHistoryForPlayer(report: report, maxGames: .max) { updated, status in
+                self.report = updated
+                self.progress = status
             }
-        }()
-
-        let overview = MatchArchiveService.computeOverviewMetrics(modeMatches)
-        let topChamps = Array(MatchArchiveService.aggregateByChampion(modeMatches).sorted { $0.games > $1.games }.prefix(6))
-        let topAugs = Array(MatchArchiveService.aggregateByAugment(modeMatches).sorted { $0.games > $1.games }.prefix(6))
-        let h2h = computeHeadToHead(targetPuuid: rep.summoner.puuid)
-
-        let signatureChampId = rep.topMasteries.first?.championId ?? topChamps.first?.championId ?? 222
-        let signatureChamp = appState.staticData.championsById[signatureChampId]
-
-        let modeSubtitle: String = {
-            switch mode {
-            case .aram:
-                return modeMatches.isEmpty
-                    ? "No ARAM matches found in scanned history"
-                    : String(format: "%d %@ Games · %.1f%% WR · %.2f KDA", overview.totalGames, mayhemOnly ? "Mayhem" : "ARAM", overview.winRate, overview.avgKDA)
-            case .summonersRift:
-                return modeMatches.isEmpty
-                    ? "No Summoner's Rift matches found in scanned history"
-                    : String(format: "%d %@ Games · %.1f%% WR · %.2f KDA", overview.totalGames, rankedOnly ? "Ranked SR" : "Rift", overview.winRate, overview.avgKDA)
-            case .arena:
-                if modeMatches.isEmpty {
-                    return "No Arena matches found in scanned history"
-                }
-                let placed = modeMatches.filter { $0.placement > 0 }
-                let avgPlace = placed.isEmpty ? 0.0 : Double(placed.reduce(0) { $0 + $1.placement }) / Double(placed.count)
-                let top4 = modeMatches.filter { ($0.placement > 0 && $0.placement <= 4) || $0.win }.count
-                let top4Rate = Double(top4) / Double(max(modeMatches.count, 1)) * 100.0
-                return String(format: "%d Arena Games · %.1f%% Top 4 · #%.2f Avg Place", modeMatches.count, top4Rate, avgPlace)
-            }
-        }()
-
-        let snapshotLabel: String = {
-            let scope = rep.reachedHistoryEnd ? "FULL" : "RECENT"
-            switch mode {
-            case .aram:
-                return "\(scope) \(mayhemOnly ? "ARAM: MAYHEM" : "ALL ARAM") SNAPSHOT (\(modeMatches.count) GAMES • \(rep.sourceLabel))"
-            case .summonersRift:
-                return "\(scope) \(rankedOnly ? "RANKED RIFT" : "SUMMONER'S RIFT") SNAPSHOT (\(modeMatches.count) GAMES • \(rep.sourceLabel))"
-            case .arena:
-                return "\(scope) ARENA (2V2V2V2) SNAPSHOT (\(modeMatches.count) GAMES • \(rep.sourceLabel))"
-            }
-        }()
-
-        return VStack(alignment: .leading, spacing: 14) {
-            // 1) Persistent Player Identity Hero Banner (Stays across ARAM / RIFT / ARENA with compact Ranked Crest Icons)
-            playerHeroBanner(
-                rep: rep,
-                signatureChamp: signatureChamp,
-                subtitle: modeSubtitle,
-                h2h: h2h
-            )
-
-            // 2) Mode-Specific Filter Strip + Full History Loader
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) {
-                    EditorialLabel(snapshotLabel, color: modeAccent)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    fullHistoryControls(rep: rep)
-                    modeSpecificToggle(mode: mode)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    EditorialLabel(snapshotLabel, color: modeAccent)
-                    HStack(spacing: 10) {
-                        fullHistoryControls(rep: rep)
-                        Spacer()
-                        modeSpecificToggle(mode: mode)
-                    }
-                }
-            }
-
-            if isLoadingFullHistory, let progress = historyProgressText {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(progress.uppercased())
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(modeAccent)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(AppTheme.panel)
-                .overlay(Rectangle().strokeBorder(modeAccent.opacity(0.45), lineWidth: 1))
-            }
-
-            // 2b) Rift Mode Ranked Standing Breakdown (Compact Solo/Duo & Flex W-L Strip)
-            if mode == .summonersRift, let ranked = rep.ranked, (ranked.soloDuo != nil || ranked.flex != nil) {
-                riftRankedStandingStrip(ranked: ranked)
-            }
-
-            // 3) Mode-Specific 5 Equal-Width KPI Cards
-            modeSpecificKPIRow(mode: mode, matches: modeMatches, overview: overview)
-
-            // 3b) ObsidianUI Status Bars — Last 20 Mode-Specific Form Strip
-            if !modeMatches.isEmpty {
-                ObsidianMatchFormStrip(
-                    title: "\(mode.shortLabel) RECENT FORM (LAST 20)",
-                    matches: modeMatches,
-                    championsById: appState.staticData.championsById,
-                    isArena: mode == .arena,
-                    accent: modeAccent
-                )
-            }
-
-            // 4) Full-Width 3-Column Summary Grid (Mode-Adapted Middle Column)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                // Column 1: Top Champions in Active Mode
-                VStack(alignment: .leading, spacing: 8) {
-                    EditorialLabel("RECENT TOP CHAMPIONS")
-                    if topChamps.isEmpty {
-                        Text("No \(mode.shortLabel) matches found.")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    } else {
-                        ForEach(topChamps) { stat in
-                            let champ = appState.staticData.championsById[stat.championId]
-                            HStack(spacing: 8) {
-                                ChampionAvatarView(champion: champ, size: 30)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(champ?.name ?? "#\(stat.championId)")
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundStyle(AppTheme.inkPrimary)
-                                    Text(String(format: "%.2f KDA • %dG", stat.kda, stat.games))
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundStyle(AppTheme.inkSecondary)
-                                }
-                                Spacer()
-                                Text(String(format: "%.0f%%", stat.winRate))
-                                    .font(.system(size: 11.5, weight: .black, design: .monospaced))
-                                    .foregroundStyle(stat.winRate >= 50 ? modeAccent : AppTheme.crimson)
-                            }
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .hextechFrame(cut: 8)
-
-                // Column 2: Mode-Specific (ARAM/Arena -> Top Augments, Rift -> Lane Breakdown)
-                if mode == .summonersRift {
-                    riftRoleBreakdownCard(matches: modeMatches)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        EditorialLabel(mode == .arena ? "RECENT ARENA AUGMENTS" : "RECENT TOP AUGMENTS")
-                        if topAugs.isEmpty {
-                            Text("No augment data in recent \(mode.shortLabel) matches.")
-                                .font(.caption)
-                                .foregroundStyle(AppTheme.inkSecondary)
-                        } else {
-                            ForEach(topAugs) { stat in
-                                let aug = appState.staticData.augmentsById[stat.augmentId]
-                                let rarity = aug?.rarity ?? .silver
-                                let color = AppTheme.color(for: rarity)
-                                HStack(spacing: 8) {
-                                    MetaRemoteIcon(url: aug?.iconURL, size: 28, borderColor: color, fallbackText: "AU")
-                                    Text(aug?.name ?? "#\(stat.augmentId)")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(color)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(String(format: "%.0f%% (%d)", stat.winRate, stat.games))
-                                        .font(.system(size: 10.5, weight: .black, design: .monospaced))
-                                        .foregroundStyle(stat.winRate >= 50 ? modeAccent : AppTheme.crimson)
-                                }
-                            }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .hextechFrame(cut: 8)
-                }
-
-                // Column 3: Top Champion Mastery (Account-Wide)
-                VStack(alignment: .leading, spacing: 8) {
-                    EditorialLabel("TOP CHAMPION MASTERY")
-                    if rep.topMasteries.isEmpty {
-                        Text("Mastery data unavailable.")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    } else {
-                        ForEach(rep.topMasteries.prefix(6), id: \.championId) { m in
-                            let champ = appState.staticData.championsById[m.championId]
-                            HStack(spacing: 8) {
-                                ChampionAvatarView(champion: champ, size: 30)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(champ?.name ?? "#\(m.championId)")
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundStyle(AppTheme.inkPrimary)
-                                    Text("\(m.points.formatted()) PTS")
-                                        .font(.system(size: 9.5, design: .monospaced))
-                                        .foregroundStyle(AppTheme.inkSecondary)
-                                }
-                                Spacer()
-                                EditorialTag("M\(m.level)", color: m.level >= 10 ? modeAccent : AppTheme.cyan)
-                            }
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(14)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .hextechFrame(cut: 8)
-            }
-
-            // 5) Mode-Specific Match History
-            if !modeMatches.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        EditorialLabel("\(mode.shortLabel) MATCH HISTORY (SHOWING \(min(modeMatches.count, visibleMatchLimit)) OF \(modeMatches.count))")
-                        Spacer()
-                    }
-                    VStack(spacing: 0) {
-                        ForEach(modeMatches.prefix(visibleMatchLimit)) { match in
-                            lookupMatchRow(match: match, mode: mode)
-                        }
-                    }
-                    .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-                    if modeMatches.count > visibleMatchLimit {
-                        HStack {
-                            Spacer()
-                            Button("SHOW MORE MATCHES (+50)  [\(modeMatches.count - visibleMatchLimit) REMAINING]") {
-                                visibleMatchLimit += 50
-                            }
-                            .buttonStyle(EditorialOutlineButtonStyle())
-                            Spacer()
-                        }
-                        .padding(.top, 4)
-                    }
-                }
-            }
+            if !Task.isCancelled { self.report = whole }
+            isLoadingHistory = false
+            progress = nil
         }
-        .id(mode)
-        .transition(.opacity)
-        .animation(.easeOut(duration: 0.18), value: mode)
     }
 
-    private func playerHeroBanner(
-        rep: PlayerLookupReport,
-        signatureChamp: ChampionSummary?,
-        subtitle: String,
-        h2h: (withGames: Int, withWins: Int, vsGames: Int, vsWins: Int)
-    ) -> some View {
-        HStack(spacing: 16) {
-            ChampionAvatarView(champion: signatureChamp, size: 54, borderColor: AppTheme.hairlineStrong)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    MotionTextScramble(
-                        rep.summoner.riotIdDisplay,
-                        font: .system(size: 22, weight: .bold),
-                        color: AppTheme.inkPrimary
-                    )
-                    .lineLimit(1)
-                }
-
-                // Compact Ranked Tier Badges with Tier Crest Icons + Level (Persistent across all 3 modes)
-                HStack(spacing: 6) {
-                    if let solo = rep.ranked?.soloDuo {
-                        compactRankedCrestPill(queueLabel: "SOLO", entry: solo, accent: AppTheme.hextechGold)
-                    }
-                    if let flex = rep.ranked?.flex {
-                        compactRankedCrestPill(queueLabel: "FLEX", entry: flex, accent: AppTheme.cyan)
-                    }
-                    if rep.ranked?.soloDuo == nil && rep.ranked?.flex == nil {
-                        EditorialTag("UNRANKED", color: AppTheme.inkSecondary)
-                    }
-                    if let lvl = rep.summoner.summonerLevel, lvl > 0 {
-                        EditorialTag("LVL \(lvl)", color: AppTheme.inkSecondary)
-                    }
-                }
-
-                Text(subtitle)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(AppTheme.inkSecondary)
-                    .lineLimit(1)
+    private func countMeetings() {
+        guard let puuid = report?.summoner.puuid else { return meetings = nil }
+        let count = appState.archiveStore.matches.count, wanted = puuid.lowercased()
+        if let meetings, meetings.puuid == puuid, meetings.count == count { return }
+        var value = Meetings()
+        for match in appState.archiveStore.matches {
+            if match.teammates.contains(where: { $0.puuid.lowercased() == wanted }) {
+                value.together += 1
+                if match.win { value.wonTogether += 1 }
             }
-
-            Spacer(minLength: 10)
-
-            h2hBadges(h2h: h2h)
+            if match.opponents.contains(where: { $0.puuid.lowercased() == wanted }) {
+                value.against += 1
+                if match.win { value.wonAgainst += 1 }
+            }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.canvas)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
+        meetings = (puuid, count, value)
     }
 
-    private func compactRankedCrestPill(queueLabel: String, entry: RankedQueueEntry, accent: Color) -> some View {
-        HStack(spacing: 5) {
-            if let crestURL = CommunityDragonService.rankedTierIconURL(tier: entry.tier ?? "") {
-                AsyncImage(url: crestURL) { phase in
-                    if case .success(let image) = phase {
-                        image
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                    } else {
-                        Rectangle().fill(accent).frame(width: 3, height: 11)
-                    }
-                }
-                .frame(width: 16, height: 16)
-            } else {
-                Rectangle().fill(accent).frame(width: 3, height: 11)
-            }
+    // MARK: - The row on top
 
-            Text("\(queueLabel) \(entry.displayRank)")
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .foregroundStyle(AppTheme.inkPrimary)
-                .lineLimit(1)
+    private var homeButton: some View {
+        Button { withAnimation(AppTheme.skin.turnTiming) { appState.exitPlayerInspection() } } label: {
+            HStack(spacing: 7) {
+                SkinGlyph(.left, size: 12)
+                Text("Back to your own pages")
+            }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(AppTheme.surface)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
+        .buttonStyle(EditorialOutlineButtonStyle())
         .fixedSize()
     }
 
-    @ViewBuilder
-    private func modeSpecificToggle(mode: AppGameMode) -> some View {
-        switch mode {
-        case .aram:
-            Toggle("MAYHEM ONLY", isOn: $mayhemOnly)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(AppTheme.inkSecondary)
-                .fixedSize()
-        case .summonersRift:
-            Toggle("RANKED ONLY", isOn: $rankedOnly)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(AppTheme.inkSecondary)
-                .fixedSize()
-        case .arena:
-            EmptyView()
+    private var field: some View {
+        HStack(spacing: 9) {
+            SkinField("Player name and #tag", text: $query, glyph: .person) { look(query) }.frame(minWidth: 180, maxWidth: 260)
+            Button("Look up") { look(query) }.buttonStyle(EditorialPrimaryButtonStyle()).disabled(!appState.isConnected || isSearching || query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
-    private func riftRankedStandingStrip(ranked: RankedStatsResponse) -> some View {
-        HStack(spacing: 10) {
-            if let solo = ranked.soloDuo {
-                riftQueueCard(title: "RANKED SOLO / DUO", entry: solo, accent: AppTheme.hextechGold)
-            }
-            if let flex = ranked.flex {
-                riftQueueCard(title: "RANKED FLEX 5V5", entry: flex, accent: AppTheme.cyan)
-            }
+    @ViewBuilder private var recentNames: some View {
+        let names = recent.filter { $0.caseInsensitiveCompare(report?.summoner.riotIdDisplay ?? "") != .orderedSame }.prefix(3)
+        if !names.isEmpty { HStack(spacing: 7) { ForEach(names, id: \.self) { name in Button(name) { look(name) }.buttonStyle(EditorialOutlineButtonStyle()) } } }
+    }
+
+    @ViewBuilder private var squadButton: some View {
+        if let id = report?.summoner.riotIdDisplay {
+            let isFriend = appState.squadRiotIds.contains { $0.caseInsensitiveCompare(id) == .orderedSame }
+            Button(isFriend ? "In your squad" : "Add to the squad") { appState.addSquadMember(id) }.buttonStyle(EditorialOutlineButtonStyle()).disabled(isFriend).fixedSize()
         }
     }
 
-    private func riftQueueCard(title: String, entry: RankedQueueEntry, accent: Color) -> some View {
-        HStack(spacing: 10) {
-            if let crestURL = CommunityDragonService.rankedTierIconURL(tier: entry.tier ?? "") {
-                AsyncImage(url: crestURL) { phase in
-                    if case .success(let img) = phase {
-                        img.resizable().interpolation(.high).scaledToFit()
-                    } else {
-                        Rectangle().fill(accent.opacity(0.2))
+    // MARK: - Before a search
+
+    private var startPage: some View {
+        let everybody = MatchArchiveService.aggregateByTeammate(appState.archiveStore.matches, friends: appState.friends).filter { $0.displayName.contains("#") }
+            .sorted { ($0.games, $0.lastPlayedAt) > ($1.games, $1.lastPlayedAt) }
+        // Somebody met once is a stranger. Only a young archive has nobody else to offer.
+        let known = everybody.prefix(12).filter { $0.games > 1 || everybody[0].games == 1 }
+        return ArchivePage(spacing: 22) {
+            if let problem {
+                HStack(spacing: 13) {
+                    SkinGlyph(.warning, size: 20).foregroundStyle(AppTheme.loss)
+                    Text(problem).font(AppTheme.font(16)).foregroundStyle(AppTheme.inkPrimary)
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+                .skinPlate(AppTheme.panel, AppTheme.loss)
+                .transition(AppTheme.skin.reveal)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Who are you curious about?").font(AppTheme.title(38)).foregroundStyle(AppTheme.inkPrimary)
+                Text("Ranks, champions and recent matches of anybody in your region. Those you play with most are listed here.").font(AppTheme.font(16)).foregroundStyle(AppTheme.inkSecondary)
+            }
+            if !known.isEmpty {
+                ListSheet {
+                    ForEach(Array(known.enumerated()), id: \.element.id) { i, mate in
+                        ListRow(place: i + 1, face: .glyph(.person), title: mate.displayName, note: mate.games == 1 ? "1 game together" : "\(mate.games) games together", cells: [RowCell(String(format: "%.0f%%", mate.winRate), "won together", mate.winRate >= 50 ? AppTheme.win : AppTheme.loss, width: 100)]) { look(mate.displayName) }
                     }
                 }
-                .frame(width: 30, height: 30)
+                .disabled(!appState.isConnected)
+                if !appState.isConnected { Text("Open the League client to look somebody up.").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary) }
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(AppTheme.inkMuted)
-                Text(entry.displayRank)
-                    .font(.system(size: 12.5, weight: .black, design: .monospaced))
-                    .foregroundStyle(AppTheme.inkPrimary)
-            }
-            Spacer()
-            Text(entry.recordSummary)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(entry.winRate >= 50 ? modeAccent : AppTheme.crimson)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity)
-        .background(AppTheme.panel)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 
-    @ViewBuilder
-    private func modeSpecificKPIRow(mode: AppGameMode, matches: [ArchivedMatch], overview: ArchiveOverviewMetrics) -> some View {
-        switch mode {
+    // MARK: - The player
+
+    private func matches(of report: PlayerLookupReport) -> [ArchivedMatch] {
+        switch appState.selectedMode {
         case .aram:
-            kpiResponsiveGrid(cards: [
-                ("RECENT GAMES", "\(overview.totalGames)", "\(overview.wins)W – \(overview.losses)L", AppTheme.inkPrimary),
-                ("WIN RATE", matches.isEmpty ? "—" : String(format: "%.1f%%", overview.winRate), "RECENT SAMPLE", overview.winRate >= 50 ? modeAccent : AppTheme.crimson),
-                ("AVG KDA", matches.isEmpty ? "—" : String(format: "%.2f", overview.avgKDA), String(format: "%.1f DEATHS/G", overview.avgDeaths), AppTheme.cyan),
-                ("AVG DMG", matches.isEmpty ? "—" : overview.avgDamage.formatted(), "\(overview.avgDPM.formatted()) DPM", AppTheme.inkPrimary),
-                ("MULTIKILLS", "\(overview.totalPentas)P / \(overview.totalQuadras)Q", "PENTAS & QUADRAS", overview.totalPentas > 0 ? modeAccent : AppTheme.inkSecondary)
-            ])
-        case .summonersRift:
-            let avgCS = matches.isEmpty ? 0.0 : matches.reduce(0.0) { $0 + $1.csPerMinute } / Double(matches.count)
-            let avgVision = matches.isEmpty ? 0.0 : Double(matches.reduce(0) { $0 + $1.visionScore }) / Double(matches.count)
-            kpiResponsiveGrid(cards: [
-                ("RIFT GAMES", "\(overview.totalGames)", "\(overview.wins)W – \(overview.losses)L", AppTheme.inkPrimary),
-                ("WIN RATE", matches.isEmpty ? "—" : String(format: "%.1f%%", overview.winRate), rankedOnly ? "RANKED SAMPLE" : "RECENT SAMPLE", overview.winRate >= 50 ? modeAccent : AppTheme.crimson),
-                ("AVG KDA", matches.isEmpty ? "—" : String(format: "%.2f", overview.avgKDA), String(format: "%.1f DEATHS/G", overview.avgDeaths), AppTheme.cyan),
-                ("AVG CS/MIN", matches.isEmpty ? "—" : String(format: "%.1f", avgCS), "FARMING PACE", AppTheme.inkPrimary),
-                ("AVG VISION", matches.isEmpty ? "—" : String(format: "%.1f", avgVision), "VISION SCORE", modeAccent)
-            ])
-        case .arena:
-            let placed = matches.filter { $0.placement > 0 }
-            let avgPlace = placed.isEmpty ? 0.0 : Double(placed.reduce(0) { $0 + $1.placement }) / Double(placed.count)
-            let top4Count = matches.filter { ($0.placement > 0 && $0.placement <= 4) || $0.win }.count
-            let firsts = matches.filter { $0.placement == 1 }.count
-            let top4Rate = matches.isEmpty ? 0.0 : Double(top4Count) / Double(matches.count) * 100.0
-            kpiResponsiveGrid(cards: [
-                ("ARENA GAMES", "\(matches.count)", "\(top4Count) TOP 4 – \(matches.count - top4Count) BOT 4", AppTheme.inkPrimary),
-                ("TOP 4 RATE", matches.isEmpty ? "—" : String(format: "%.1f%%", top4Rate), "PODIUM FINISHES", top4Rate >= 50 ? modeAccent : AppTheme.crimson),
-                ("AVG PLACE", placed.isEmpty ? "—" : String(format: "#%.2f", avgPlace), "8-TEAM LOBBY", avgPlace > 0 && avgPlace <= 4.0 ? modeAccent : AppTheme.inkPrimary),
-                ("1ST PLACES", "\(firsts)", "ARENA VICTORIES", firsts > 0 ? AppTheme.hextechGold : AppTheme.inkSecondary),
-                ("AVG DMG", matches.isEmpty ? "—" : overview.avgDamage.formatted(), String(format: "%.2f AVG KDA", overview.avgKDA), AppTheme.cyan)
-            ])
+            let all = report.recentMatches.filter(\.isAramMode), mayhem = all.filter(\.isMayhem)
+            return mayhemOnly && !mayhem.isEmpty ? mayhem : all
+        case .summonersRift: return report.recentMatches.filter { $0.isSummonersRift && (!rankedOnly || [420, 440].contains($0.queueId)) }
+        case .arena: return report.recentMatches.filter(\.isArena)
         }
     }
 
-    private func kpiResponsiveGrid(cards: [(String, String, String, Color)]) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 10) {
-                ForEach(Array(cards.enumerated()), id: \.offset) { _, c in
-                    lookupKPICard(c.0, c.1, c.2, c.3)
+    private func reportPage(_ report: PlayerLookupReport) -> some View {
+        let mode = appState.selectedMode, list = matches(of: report), overview = MatchArchiveService.computeOverviewMetrics(list)
+        let champions = MatchArchiveService.aggregateByChampion(list).sorted { $0.games != $1.games ? $0.games > $1.games : $0.winRate > $1.winRate }
+        let name = report.summoner.gameName ?? report.summoner.riotIdDisplay
+        return ArchivePage(spacing: 24) {
+            banner(report, name: name, champion: report.topMasteries.first?.championId ?? champions.first?.championId)
+            HStack(spacing: 14) {
+                switch mode {
+                case .aram: Toggle("Only ARAM: Mayhem", isOn: $mayhemOnly).toggleStyle(SkinToggleStyle()).font(AppTheme.font(15)).foregroundStyle(AppTheme.inkPrimary).fixedSize()
+                case .summonersRift: Toggle("Only ranked games", isOn: $rankedOnly).toggleStyle(SkinToggleStyle()).font(AppTheme.font(15)).foregroundStyle(AppTheme.inkPrimary).fixedSize()
+                case .arena: EmptyView()
+                }
+                Spacer(minLength: 8)
+                if isLoadingHistory {
+                    SkinSpinner(size: 20)
+                    Text(progress ?? "Reading the match history").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1)
+                    Button("Stop") {
+                        historyTask?.cancel()
+                        historyTask = nil
+                        isLoadingHistory = false
+                        progress = nil
+                    }
+                    .buttonStyle(EditorialOutlineButtonStyle())
+                } else if report.reachedHistoryEnd {
+                    Text("This is the whole history, \(report.totalScanned.formatted()) games").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary)
+                } else {
+                    Text("Read from the latest \(max(report.totalScanned, report.recentMatches.count).formatted()) games").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary)
+                    Button("Read the whole history") { readHistory(of: report) }.buttonStyle(EditorialOutlineButtonStyle()).disabled(!appState.isConnected)
                 }
             }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                ForEach(Array(cards.enumerated()), id: \.offset) { _, c in
-                    lookupKPICard(c.0, c.1, c.2, c.3)
-                }
-            }
-        }
-    }
-
-    private func riftRoleBreakdownCard(matches: [ArchivedMatch]) -> some View {
-        let grouped = Dictionary(grouping: matches, by: \.normalizedRole)
-        let roles = grouped.map { role, list -> (role: String, games: Int, winRate: Double) in
-            let wins = list.filter(\.win).count
-            let wr = list.isEmpty ? 0.0 : Double(wins) / Double(list.count) * 100.0
-            return (role, list.count, wr)
-        }.sorted { $0.games > $1.games }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            EditorialLabel("RIFT LANE BREAKDOWN")
-            if roles.isEmpty {
-                Text("No Summoner's Rift lane data yet.")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.inkSecondary)
+            if list.isEmpty {
+                NothingFound(title: "No games in this mode", hint: "\(name) has not played \(mode.displayName) lately. Another map may tell more.", action: nil)
             } else {
-                ForEach(roles, id: \.role) { item in
-                    HStack(spacing: 8) {
-                        EditorialTag(item.role, color: modeAccent)
-                        Text("\(item.games) GAMES")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                        Spacer()
-                        Text(String(format: "%.0f%% WR", item.winRate))
-                            .font(.system(size: 11, weight: .black, design: .monospaced))
-                            .foregroundStyle(item.winRate >= 50 ? modeAccent : AppTheme.crimson)
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .hextechFrame(cut: 8)
-    }
-
-    private func lookupMatchRow(match: ArchivedMatch, mode: AppGameMode) -> some View {
-        let champ = appState.staticData.championsById[match.championId]
-        let isPositive = mode == .arena ? ((match.placement > 0 && match.placement <= 4) || match.win) : match.win
-        let resColor = isPositive ? modeAccent : AppTheme.crimson
-
-        return HStack(spacing: 10) {
-            Rectangle().fill(resColor).frame(width: 3, height: 34)
-            ChampionAvatarView(champion: champ, size: 34, borderColor: resColor)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text((champ?.name ?? "#\(match.championId)").uppercased())
-                        .font(.system(size: 11.5, weight: .black))
-                        .foregroundStyle(AppTheme.inkPrimary)
-
-                    if mode == .arena {
-                        let placeLabel = match.placement > 0 ? "#\(match.placement)" : (match.win ? "TOP 4" : "BOT 4")
-                        EditorialTag(placeLabel, color: match.placement == 1 ? AppTheme.hextechGold : resColor, filled: match.placement == 1 || isPositive)
-                    } else {
-                        EditorialTag(match.win ? "WIN" : "LOSS", color: resColor, filled: match.win)
-                    }
-
-                    if mode == .aram && match.isMayhem {
-                        EditorialTag("MAYHEM", color: AppTheme.cyan)
-                    } else if mode == .summonersRift {
-                        EditorialTag(match.queueDisplayName.uppercased(), color: AppTheme.inkSecondary)
-                        if match.normalizedRole != "FILL" {
-                            EditorialTag(match.normalizedRole, color: modeAccent)
+                figures(list, overview, mode)
+                FormStrip(title: "The last \(min(20, list.count)) games", matches: list, isArena: mode == .arena)
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("Plays the most", size: 20)
+                    ChampWall(width: 158) {
+                        ForEach(Array(champions.prefix(6).enumerated()), id: \.element.id) { i, stat in
+                            ChampCard(champion: appState.staticData.championsById[stat.championId], top: String(format: "%.0f%% won", stat.winRate), name: appState.championName(stat.championId), note: "\(stat.games) \(stat.games == 1 ? "game" : "games"), \(String(format: "%.1f", stat.kda)) KDA", color: stat.winRate >= 50 ? AppTheme.win : AppTheme.loss, isLit: i == 0, seed: stat.championId)
                         }
                     }
                 }
-
-                if mode == .summonersRift {
-                    Text("\(match.kills)/\(match.deaths)/\(match.assists)  •  \(match.cs) CS (\(String(format: "%.1f", match.csPerMinute))/m)  •  \(match.visionScore) VIS  •  \(match.damageToChampions.formatted()) DMG  •  \(match.durationSeconds / 60)m")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkSecondary)
-                } else {
-                    Text("\(match.kills)/\(match.deaths)/\(match.assists)  •  \(match.damageToChampions.formatted()) DMG  •  \(match.durationSeconds / 60)m")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkSecondary)
+                HStack(alignment: .top, spacing: 18) {
+                    if mode == .summonersRift { lanes(list) } else { augments(list) }
+                    masteries(report)
                 }
             }
-            Spacer()
-            if !match.augmentIds.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(match.augmentIds.prefix(4), id: \.self) { aid in
-                        let aug = appState.staticData.augmentsById[aid]
-                        let rarity = aug?.rarity ?? .silver
-                        MetaRemoteIcon(url: aug?.iconURL, size: 22, borderColor: AppTheme.color(for: rarity), fallbackText: "A")
-                            .help(aug?.name ?? "#\(aid)")
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(AppTheme.surface)
-        .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-    }
-
-    @ViewBuilder
-    private func fullHistoryControls(rep: PlayerLookupReport) -> some View {
-        if isLoadingFullHistory {
-            Button("Stop") {
-                historyTask?.cancel()
-                historyTask = nil
-                isLoadingFullHistory = false
-                historyProgressText = nil
-            }
-            .buttonStyle(EditorialOutlineButtonStyle())
-        } else if rep.reachedHistoryEnd {
-            EditorialTag("Full History (\(rep.totalScanned) Scanned)", color: AppTheme.cyan)
-        } else {
-            Button("Load Full History") {
-                startFullHistoryLoad(for: rep)
-            }
-            .buttonStyle(EditorialPrimaryButtonStyle())
-            .disabled(!appState.isConnected)
-        }
-    }
-
-    private func startFullHistoryLoad(for rep: PlayerLookupReport) {
-        historyTask?.cancel()
-        isLoadingFullHistory = true
-        historyProgressText = "SGP: Paginating full match history..."
-        historyTask = Task { @MainActor in
-            let finalReport = await appState.loadFullHistoryForPlayer(
-                report: rep,
-                maxGames: 2000,
-                onProgress: { updated, status in
-                    self.report = updated
-                    self.historyProgressText = status
-                }
-            )
-            if !Task.isCancelled {
-                self.report = finalReport
-            }
-            self.isLoadingFullHistory = false
-            self.historyProgressText = nil
-        }
-    }
-
-    private func playerIdentityLeft(rep: PlayerLookupReport, profileURL: URL?) -> some View {
-        HStack(spacing: 14) {
-            MetaRemoteIcon(url: profileURL, size: 54, borderColor: modeAccent, fallbackText: String(rep.summoner.riotIdDisplay.prefix(2)))
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(rep.summoner.riotIdDisplay)
-                        .font(.system(size: 20, weight: .black))
-                        .foregroundStyle(AppTheme.inkPrimary)
-                    if let lvl = rep.summoner.summonerLevel, lvl > 0 {
-                        EditorialTag("LVL \(lvl)", color: AppTheme.inkSecondary)
-                    }
-                }
-                HStack(spacing: 6) {
-                    if let solo = rep.ranked?.soloDuo {
-                        EditorialMetricPill(label: "SOLO/DUO", value: solo.displayRank, valueColor: modeAccent)
-                    }
-                    if let flex = rep.ranked?.flex {
-                        EditorialMetricPill(label: "FLEX", value: flex.displayRank, valueColor: AppTheme.cyan)
-                    }
-                    if rep.ranked?.soloDuo == nil && rep.ranked?.flex == nil {
-                        EditorialTag("UNRANKED", color: AppTheme.inkSecondary)
-                    }
+            if !list.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("Matches", size: 20)
+                    MatchLedger(matches: list, shown: $shown) {}
                 }
             }
         }
     }
 
-    private func h2hBadges(h2h: (withGames: Int, withWins: Int, vsGames: Int, vsWins: Int)) -> some View {
-        HStack(spacing: 8) {
-            if h2h.withGames > 0 {
-                let wr = Double(h2h.withWins) / Double(h2h.withGames) * 100.0
-                EditorialMetricPill(
-                    label: "WITH YOU",
-                    value: String(format: "%dW–%dL (%.0f%%)", h2h.withWins, h2h.withGames - h2h.withWins, wr),
-                    valueColor: wr >= 50 ? modeAccent : AppTheme.crimson
-                )
-            }
-            if h2h.vsGames > 0 {
-                let wr = Double(h2h.vsWins) / Double(h2h.vsGames) * 100.0
-                EditorialMetricPill(
-                    label: "VS YOU",
-                    value: String(format: "%dW–%dL (%.0f%%)", h2h.vsWins, h2h.vsGames - h2h.vsWins, wr),
-                    valueColor: wr >= 50 ? modeAccent : AppTheme.crimson
-                )
+    private func banner(_ report: PlayerLookupReport, name: String, champion: Int?) -> some View {
+        let solo = report.ranked?.soloDuo, flex = report.ranked?.flex, met = meetings?.value ?? Meetings()
+        return HeroBanner(champion: champion.flatMap { appState.staticData.championsById[$0] }, title: name, height: 250) {
+            Text([report.summoner.tagLine.map { "#\($0)" } ?? "", report.summoner.summonerLevel.map { "level \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")).font(AppTheme.font(16)).foregroundStyle(AppTheme.inkSecondary)
+            FlowRow(spacing: 26, lineSpacing: 10) {
+                standing(solo, "ranked solo")
+                if flex?.isUnranked == false { standing(flex, "ranked flex") }
+                if met.together > 0 { BannerFigure("\(met.wonTogether) to \(met.together - met.wonTogether)", "with you", met.wonTogether * 2 >= met.together ? AppTheme.win : AppTheme.loss) }
+                if met.against > 0 { BannerFigure("\(met.wonAgainst) to \(met.against - met.wonAgainst)", "for you against \(name)", met.wonAgainst * 2 >= met.against ? AppTheme.win : AppTheme.loss) }
             }
         }
     }
 
-    private func lookupKPICard(_ label: String, _ value: String, _ sub: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            EditorialLabel(label, color: AppTheme.inkSecondary)
-            Text(value)
-                .font(.system(size: 19, weight: .black, design: .monospaced))
-                .foregroundStyle(color)
-                .lineLimit(1)
-            Text(sub)
-                .font(.system(size: 9.5, design: .monospaced))
-                .foregroundStyle(AppTheme.inkSecondary)
-                .lineLimit(1)
+    private func standing(_ entry: RankedQueueEntry?, _ queue: String) -> some View {
+        HStack(spacing: 11) {
+            ChallengeCrest(level: entry?.isUnranked == false ? entry?.tier : nil, size: 54)
+            BannerFigure(entry?.title ?? "Unranked", [queue, entry?.record ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppTheme.panel)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-        .reactBitsSpotlight(color: color)
     }
 
-    private func computeHeadToHead(targetPuuid: String) -> (withGames: Int, withWins: Int, vsGames: Int, vsWins: Int) {
-        let lower = targetPuuid.lowercased()
-        var withG = 0, withW = 0, vsG = 0, vsW = 0
-        for m in appState.archiveStore.matches {
-            if m.teammates.contains(where: { $0.puuid.lowercased() == lower }) {
-                withG += 1
-                if m.win { withW += 1 }
+    private func figures(_ list: [ArchivedMatch], _ o: ArchiveOverviewMetrics, _ mode: AppGameMode) -> some View {
+        let count = Double(max(1, list.count)), half = ArenaFormat.half(list), arena = MatchArchiveService.computeArenaOverviewMetrics(list)
+        return FigureStrip(minimum: 150) {
+            if mode == .arena {
+                FigureCell(label: "Average place", value: String(format: "%.2f", arena.avgPlacement), note: "over \(list.count) games")
+                FigureCell(label: ArenaFormat.halfTitle(list), value: String(format: "%.1f%%", arena.top4Rate), note: "\(arena.top4Count) times", color: arena.top4Rate >= 50 ? AppTheme.win : AppTheme.loss)
+                FigureCell(label: "First place", value: "\(arena.firstPlaces)", note: String(format: "%.0f%% of the games", Double(arena.firstPlaces) / count * 100), color: AppTheme.gold)
+            } else {
+                FigureCell(label: "Win rate", value: String(format: "%.1f%%", o.winRate), note: "\(o.wins) won, \(o.losses) lost", color: o.winRate >= 50 ? AppTheme.win : AppTheme.loss)
             }
-            if m.opponents.contains(where: { $0.puuid.lowercased() == lower }) {
-                vsG += 1
-                if m.win { vsW += 1 }
+            FigureCell(label: "KDA", value: String(format: "%.2f", o.avgKDA), note: String(format: "%.1f deaths a game", o.avgDeaths))
+            FigureCell(label: "Damage a game", value: o.avgDamage.formatted(), note: "\(o.avgDPM.formatted()) a minute")
+            if mode == .summonersRift {
+                FigureCell(label: "Minions a minute", value: String(format: "%.1f", list.reduce(0) { $0 + $1.csPerMinute } / count))
+                FigureCell(label: "Vision score", value: String(format: "%.1f", Double(list.reduce(0) { $0 + $1.visionScore }) / count))
+            } else if mode == .aram {
+                FigureCell(label: "Pentakills", value: "\(o.totalPentas)", note: "\(o.totalQuadras) quadrakills", color: o.totalPentas > 0 ? AppTheme.gold : AppTheme.inkPrimary)
             }
         }
-        return (withG, withW, vsG, vsW)
     }
 
-    @MainActor
-    private func performLookup(_ raw: String) async {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        historyTask?.cancel()
-        historyTask = nil
-        isLoadingFullHistory = false
-        historyProgressText = nil
-        visibleMatchLimit = 25
-        isSearching = true
-        errorMessage = nil
-        defer { isSearching = false }
+    private func sheet<Lines: View>(_ title: String, @ViewBuilder _ lines: () -> Lines) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            SkinHeading(title, size: 17)
+            lines()
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .skinPlate(AppTheme.panel)
+    }
 
-        do {
-            let result = try await appState.lookupPlayer(query: trimmed)
-            self.report = result
-            let canonical = result.summoner.riotIdDisplay
-            recentQueries.removeAll { $0.caseInsensitiveCompare(canonical) == .orderedSame }
-            recentQueries.insert(canonical, at: 0)
-            if recentQueries.count > 6 { recentQueries = Array(recentQueries.prefix(6)) }
-        } catch {
-            self.report = nil
-            self.errorMessage = "Could not find \"\(trimmed)\" on your region. Make sure you include #Tag (e.g. Name#EUW)."
+    private func augments(_ list: [ArchivedMatch]) -> some View {
+        let stats = MatchArchiveService.aggregateByAugment(list).sorted { $0.games > $1.games }.prefix(7)
+        return sheet("Augments taken most") {
+            if stats.isEmpty { Text("The client does not say which augments were taken.").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary) }
+            ForEach(stats) { stat in
+                let augment = appState.staticData.augmentsById[stat.augmentId]
+                PlainLine(badge: (augment?.iconURL, SkinBadgeColor.fill(augment?.rarity)), title: augment?.title ?? "Unknown augment", value: String(format: "%.0f%% won", stat.winRate), note: "\(stat.games) \(stat.games == 1 ? "game" : "games")", color: stat.winRate >= 50 ? AppTheme.win : AppTheme.loss)
+            }
+        }
+    }
+
+    private func lanes(_ list: [ArchivedMatch]) -> some View {
+        let roles = Dictionary(grouping: list, by: \.normalizedRole).map { (name: $0.key, games: $0.value.count, won: $0.value.filter(\.win).count) }.sorted { $0.games > $1.games }
+        return sheet("Lanes") {
+            ForEach(roles, id: \.name) { role in
+                VStack(spacing: 5) {
+                    PlainLine(title: RiftLane.title(role.name), value: "\(role.won * 100 / max(1, role.games))% won", note: "\(role.games) \(role.games == 1 ? "game" : "games")", color: role.won * 2 >= role.games ? AppTheme.win : AppTheme.loss)
+                    SkinMeter(Double(role.games) / Double(max(1, roles.first?.games ?? 1)), color: AppTheme.info).frame(height: 8)
+                }
+            }
+        }
+    }
+
+    private func masteries(_ report: PlayerLookupReport) -> some View {
+        sheet("Champion mastery") {
+            if report.topMasteries.isEmpty { Text("The client does not say anything about mastery.").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary) }
+            ForEach(report.topMasteries.prefix(7), id: \.championId) { mastery in
+                PlainLine(champion: appState.staticData.championsById[mastery.championId], title: appState.championName(mastery.championId), value: "Level \(mastery.level)", note: "\(mastery.points.formatted()) points", color: mastery.level >= 10 ? AppTheme.gold : AppTheme.inkPrimary)
+            }
         }
     }
 }

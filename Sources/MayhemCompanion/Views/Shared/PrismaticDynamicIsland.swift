@@ -73,7 +73,7 @@ public final class NotchDynamicIslandController {
     private var screenObserver: NSObjectProtocol?
     private var currentSize: CGSize = CGSize(width: 196, height: 32)
     private var currentXOffset: CGFloat = 0
-    private weak var boundAppState: AppState?
+    private var shrinking: Task<Void, Never>?
 
     private init() {}
 
@@ -82,7 +82,6 @@ public final class NotchDynamicIslandController {
     }
 
     public func show(appState: AppState) {
-        self.boundAppState = appState
         if let existing = panel {
             repositionPanel(existing, size: currentSize, xOffset: currentXOffset, animated: false)
             existing.orderFrontRegardless()
@@ -97,14 +96,10 @@ public final class NotchDynamicIslandController {
             hasHardwareNotch: metrics.hasHardwareNotch,
             notchWidth: metrics.notchWidth,
             notchHeight: metrics.notchHeight,
-            onPreferredFrameChange: { [weak self] newSize, xOffset in
-                guard let self, let panel = self.panel else { return }
-                self.currentSize = newSize
-                self.currentXOffset = xOffset
-                self.repositionPanel(panel, size: newSize, xOffset: xOffset, animated: true)
-            }
+            onPreferredFrameChange: { [weak self] size, xOffset in self?.fit(size, xOffset) }
         )
         .environment(appState)
+        .environment(\.locale, InterfaceLocale.current)
 
         let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.wantsLayer = true
@@ -150,6 +145,19 @@ public final class NotchDynamicIslandController {
         panel?.orderOut(nil)
     }
 
+    /// Grows at once and shrinks only after the plate has folded away.
+    private func fit(_ size: CGSize, _ xOffset: CGFloat) {
+        guard let panel, size != currentSize || xOffset != currentXOffset else { return }
+        let shrinks = size.height < currentSize.height
+        (currentSize, currentXOffset) = (size, xOffset)
+        shrinking?.cancel()
+        guard shrinks else { return repositionPanel(panel, size: size, xOffset: xOffset, animated: false) }
+        shrinking = Task {
+            try? await Task.sleep(for: .milliseconds(520))
+            if !Task.isCancelled { repositionPanel(panel, size: size, xOffset: xOffset, animated: false) }
+        }
+    }
+
     private func repositionPanel(_ panel: AlcoveNotchPanel, size: CGSize, xOffset: CGFloat, animated: Bool) {
         let target = Self.frameFlushAtTopNotch(size: size, xOffset: xOffset)
         if animated {
@@ -192,396 +200,218 @@ public final class NotchDynamicIslandController {
     }
 }
 
-// MARK: - Pure-Black Minimal Alcove Notch View
+// MARK: - The island
 
+/// A black bar that belongs to the notch, with what matters right now hanging below it on the skin's own material.
 public struct NotchDynamicIslandView: View {
-    @Environment(AppState.self) private var appState
+    @Environment(AppState.self) private var app
     let hasHardwareNotch: Bool
     let notchWidth: CGFloat
     let notchHeight: CGFloat
     let onPreferredFrameChange: (CGSize, CGFloat) -> Void
 
-    @State private var isExpanded: Bool = false
+    @State private var isOpened = Self.startsOpen
+    #if DEBUG
+    static var startsOpen = false
+    #else
+    private static let startsOpen = false
+    #endif
 
-    private let pitchBlack = Color(nsColor: .black)
+    private enum Moment: Equatable { case readyCheck, champSelect, queue, idle }
 
-    private var subtleAccent: Color {
-        appState.selectedMode.accent
+    private var moment: Moment {
+        switch app.gameflowPhase {
+        case .readyCheck: .readyCheck
+        case .champSelect where app.champSelectSession != nil: .champSelect
+        case .matchmaking: .queue
+        default: .idle
+        }
     }
 
-    private enum IslandState: Equatable {
-        case readyCheck
-        case champSelect
-        case matchmaking
-        case standby
-    }
+    private var isOpen: Bool { moment == .readyCheck || (moment != .queue && isOpened) }
 
-    private var currentState: IslandState {
-        if appState.gameflowPhase == .readyCheck { return .readyCheck }
-        if appState.gameflowPhase == .champSelect, appState.champSelectSession != nil { return .champSelect }
-        if appState.gameflowPhase == .matchmaking { return .matchmaking }
-        return .standby
-    }
-
-    private var effectivelyExpanded: Bool {
-        if currentState == .readyCheck { return true }
-        if currentState == .matchmaking { return false }
-        return isExpanded
-    }
-
-    private var localChampionId: Int {
-        appState.champSelectSession?.localPlayer?.championId ?? 0
-    }
-
-    private var benchChampionIds: [Int] {
-        guard let session = appState.champSelectSession else { return [] }
-        let localId = localChampionId
+    /// Yours first, then what you can take.
+    private var champions: [Int] {
+        guard let session = app.champSelectSession else { return [] }
         var ids: [Int] = []
-        for item in (session.benchChampions ?? []) where item.championId > 0 && item.championId != localId {
-            if !ids.contains(item.championId) { ids.append(item.championId) }
-        }
-        for cid in session.dealtCardChampionIds where cid > 0 && cid != localId {
-            if !ids.contains(cid) { ids.append(cid) }
-        }
+        for id in [session.localPlayer?.championId ?? 0] + session.dealtCardChampionIds + session.sharedBenchChampions.map(\.championId) where id > 0 && !ids.contains(id) { ids.append(id) }
         return ids
     }
 
-    private var champSelectAllIds: [Int] {
-        var all: [Int] = []
-        if localChampionId > 0 { all.append(localChampionId) }
-        for cid in benchChampionIds where !all.contains(cid) {
-            all.append(cid)
-        }
-        return all
-    }
+    private var columns: Int { champions.count <= 7 ? max(6, champions.count) : min(8, (champions.count + 1) / 2) }
 
-    private var champGridColumns: Int {
-        let count = max(champSelectAllIds.count, 1)
-        if count <= 7 { return max(count, 4) }
-        return min(8, Int(ceil(Double(count) / 2.0)))
-    }
+    /// Room around the plate for its shadow and what sticks out of it.
+    private static let margin = EdgeInsets(top: 9, leading: 20, bottom: 22, trailing: 20)
 
-    private var champGridRows: Int {
-        let count = champSelectAllIds.count
-        if count == 0 { return 1 }
-        return Int(ceil(Double(count) / Double(max(champGridColumns, 1))))
-    }
-
-    private var targetMetrics: (size: CGSize, xOffset: CGFloat) {
-        switch currentState {
-        case .matchmaking:
-            // ONLY right side of the notch extends by +56pt for the live queue timer
-            let rightEar: CGFloat = 56
-            return (CGSize(width: notchWidth + rightEar, height: notchHeight), rightEar / 2.0)
-
-        case .readyCheck:
-            // Ultra-compact Accept / Decline directly below the notch
-            return (CGSize(width: max(notchWidth + 56, 248), height: notchHeight + 40), 0)
-
-        case .champSelect:
-            if effectivelyExpanded {
-                let cols = champGridColumns
-                let rows = champGridRows
-                let gridW = CGFloat(cols) * 32 + CGFloat(max(cols - 1, 0)) * 5 + 36
-                let w = max(notchWidth + 60, min(gridW, 344))
-                let h = notchHeight + (champSelectAllIds.isEmpty ? 34 : (CGFloat(rows) * 32 + CGFloat(max(rows - 1, 0)) * 5 + 20))
-                return (CGSize(width: w, height: h), 0)
-            } else {
-                // Collapsed Champ Select: small selected champion icon on LEFT ear + bench count on RIGHT ear
-                return (CGSize(width: notchWidth + 72, height: notchHeight), 0)
-            }
-
-        case .standby:
-            if effectivelyExpanded {
-                return (CGSize(width: max(notchWidth + 68, 256), height: notchHeight + 44), 0)
-            } else {
-                return (CGSize(width: notchWidth, height: notchHeight), 0)
-            }
+    private var plateSize: CGSize {
+        switch moment {
+        case .readyCheck: CGSize(width: 396, height: 76)
+        case .champSelect: CGSize(width: CGFloat(columns) * 48 + 24, height: 42 + CGFloat(max(1, (champions.count + columns - 1) / columns)) * 48 + 16)
+        case .idle: CGSize(width: 432, height: 76)
+        case .queue: .zero
         }
     }
 
-    private var notchShape: AlcoveNotchShape {
-        AlcoveNotchShape(
-            topCornerRadius: effectivelyExpanded ? 11 : 7,
-            bottomCornerRadius: effectivelyExpanded ? 16 : 10
-        )
+    private var barWidth: CGFloat {
+        switch moment {
+        case .queue: notchWidth + 64
+        case .champSelect where !isOpen: notchWidth + 84
+        default: notchWidth
+        }
     }
+
+    private var frame: CGSize {
+        let margin = Self.margin
+        return isOpen ? CGSize(width: max(barWidth, plateSize.width + margin.leading + margin.trailing), height: notchHeight + plateSize.height + margin.top + margin.bottom) : CGSize(width: barWidth, height: notchHeight)
+    }
+
+    /// Only the ear with the clock sticks out while you wait for a match.
+    private var shift: CGFloat { moment == .queue ? 32 : 0 }
 
     public var body: some View {
-        let metrics = targetMetrics
-
+        let skin = AppTheme.skin, frame = frame
         VStack(spacing: 0) {
-            // Top Notch Bar — reliable single-click Button to open/close even when app is inactive
-            notchTopButton
-                .frame(height: notchHeight)
-
-            // Compact Expanded Content
-            if effectivelyExpanded {
-                expandedContent
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
-                    .padding(.top, 2)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+            bar.frame(width: barWidth, height: notchHeight)
+            if isOpen {
+                Group {
+                    switch moment {
+                    case .readyCheck: readyCheck
+                    case .champSelect: bench
+                    default: switches
+                    }
+                }
+                .frame(width: plateSize.width, height: plateSize.height)
+                .skinPlate(AppTheme.panel, moment == .readyCheck ? AppTheme.accent : .clear)
+                .environment(\.skinGroundIsPainted, true)
+                .padding(Self.margin)
+                .transition(skin.reveal)
             }
         }
-        .frame(width: metrics.size.width, height: metrics.size.height, alignment: .top)
-        .background(pitchBlack)
-        .clipShape(notchShape)
-        .onChange(of: metrics.size) { _, _ in
-            onPreferredFrameChange(metrics.size, metrics.xOffset)
-        }
-        .onChange(of: metrics.xOffset) { _, _ in
-            onPreferredFrameChange(metrics.size, metrics.xOffset)
-        }
-        .onChange(of: currentState) { oldState, newState in
-            if newState == .readyCheck || newState == .champSelect {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                    isExpanded = true
-                }
-            } else if oldState == .champSelect || oldState == .readyCheck {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                    isExpanded = false
-                }
-            }
-            let updated = targetMetrics
-            onPreferredFrameChange(updated.size, updated.xOffset)
-        }
-        .onAppear {
-            onPreferredFrameChange(metrics.size, metrics.xOffset)
+        .frame(width: frame.width, height: frame.height, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.colorScheme, skin.groundScheme)
+        .environment(\.modeAccent, app.selectedMode.accent)
+        .onAppear { onPreferredFrameChange(frame, shift) }
+        .onChange(of: frame) { onPreferredFrameChange(self.frame, shift) }
+        .onChange(of: shift) { onPreferredFrameChange(self.frame, shift) }
+        .onChange(of: moment) { old, new in
+            // Opens by itself when there is something to decide.
+            if new == .champSelect || old == .champSelect { withAnimation(AppTheme.skin.arrive) { isOpened = new == .champSelect } }
         }
     }
 
-    // MARK: - Top Notch Clickable Bar
+    // MARK: The bar
 
-    private var notchTopButton: some View {
+    private var bar: some View {
         Button {
-            guard currentState != .readyCheck && currentState != .matchmaking else { return }
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
-                isExpanded.toggle()
-            }
+            guard moment != .readyCheck, moment != .queue else { return }
+            withAnimation(AppTheme.skin.arrive) { isOpened.toggle() }
         } label: {
-            HStack(spacing: 0) {
-                if currentState == .matchmaking {
-                    Color.clear.frame(width: notchWidth - 4)
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(subtleAccent)
-                            .frame(width: 4, height: 4)
-                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                            Text(formattedQueueElapsed(now: context.date))
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(Color.white.opacity(0.92))
+            AlcoveNotchShape(topCornerRadius: 7, bottomCornerRadius: 10).fill(.black)
+                .overlay(alignment: .trailing) {
+                    switch moment {
+                    case .queue:
+                        SkinTicker(every: 1) { time in Text(waited(time)).font(AppTheme.font(13, .semibold)).monospacedDigit().foregroundStyle(AppTheme.accent) }.frame(width: 58).padding(.trailing, 6)
+                    case .champSelect where !isOpen:
+                        HStack(spacing: 4) {
+                            SkinGlyph(.cards, size: 13)
+                            Text("\(max(0, champions.count - 1))").font(AppTheme.font(13, .semibold)).monospacedDigit()
+                        }
+                        .foregroundStyle(AppTheme.accent)
+                        .frame(width: 40)
+                        .padding(.trailing, 4)
+                    default: EmptyView()
+                    }
+                }
+                .overlay(alignment: .leading) {
+                    if moment == .champSelect, !isOpen, let id = app.champSelectSession?.localPlayer?.championId, id > 0 {
+                        ChampionAvatarView(champion: app.staticData.championsById[id], size: 20).frame(width: 40).padding(.leading, 4)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .environment(\.colorScheme, .dark)
+        .accessibilityLabel(isOpen ? "Close the island" : "Open the island")
+    }
+
+    private func waited(_ now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(app.queueStartDate ?? now)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    // MARK: What hangs below
+
+    private var readyCheck: some View {
+        HStack(spacing: 13) {
+            MapGlyph(app.selectedMode).foregroundStyle(AppTheme.accent).frame(width: 34, height: 34)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Match found").font(AppTheme.title(20)).foregroundStyle(AppTheme.inkPrimary)
+                Text(app.autoReadyCheckEnabled ? "Prismatic accepts for you" : app.selectedMode.displayName).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("Accept") { Task { await app.acceptReadyCheckNow() } }.buttonStyle(EditorialPrimaryButtonStyle())
+            Button("Decline") { Task { await app.declineReadyCheckNow() } }.buttonStyle(EditorialOutlineButtonStyle())
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var bench: some View {
+        let ids = champions, held = app.champSelectSession?.localPlayer?.championId ?? 0
+        let facts = app.champSelectSession.map { SelectFacts.make(app, $0, order: .best) }
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                Text(facts?.headline(app) ?? "").font(AppTheme.title(16)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1).minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+                if let session = app.champSelectSession { SelectCountdown(session: session) { text, _, isLate in Text(text).font(AppTheme.title(16)).monospacedDigit().foregroundStyle(isLate ? AppTheme.loss : AppTheme.accent) } }
+            }
+            .frame(height: 24)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(stride(from: 0, to: ids.count, by: columns)), id: \.self) { start in
+                    HStack(spacing: 8) {
+                        ForEach(ids[start..<min(ids.count, start + columns)], id: \.self) { id in
+                            Button { Task { await app.benchSwap(championId: id) } } label: {
+                                ChampionAvatarView(champion: app.staticData.championsById[id], size: 40, borderColor: id == held ? AppTheme.accent : (id == facts?.best?.id ? AppTheme.win : nil))
+                                    .opacity(app.swapInFlightChampionId == id ? 0.5 : 1)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PressStyle())
+                            .disabled(id == held || app.swapInFlightChampionId != nil)
+                            .help(id == held ? "You are holding \(app.championName(id))" : "Take \(app.championName(id))")
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.trailing, 8)
-                } else if currentState == .champSelect && !effectivelyExpanded {
-                    // Left Ear: small selected champion icon
-                    HStack {
-                        if localChampionId > 0 {
-                            ChampionAvatarView(
-                                champion: appState.staticData.championsById[localChampionId],
-                                size: 18,
-                                borderColor: subtleAccent.opacity(0.75)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        } else {
-                            Circle()
-                                .fill(subtleAccent)
-                                .frame(width: 5, height: 5)
-                        }
-                    }
-                    .frame(width: 36, alignment: .center)
-                    .padding(.leading, 6)
-
-                    // Physical camera notch center
-                    Color.clear.frame(maxWidth: .infinity)
-
-                    // Right Ear: minimal bench count
-                    Text("\(benchChampionIds.count)B")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(benchChampionIds.isEmpty ? Color.white.opacity(0.45) : subtleAccent.opacity(0.9))
-                        .frame(width: 36, alignment: .center)
-                        .padding(.trailing, 6)
-                } else {
-                    // Full pitch-black clickable surface across the notch (1 click opens / 1 click closes)
-                    pitchBlack.opacity(0.001)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var switches: some View {
+        HStack(spacing: 16) {
+            Button("Open Prismatic") {
+                AppDelegate.focusMainWindow()
+                withAnimation(AppTheme.skin.arrive) { isOpened = false }
+            }
+            .buttonStyle(EditorialPrimaryButtonStyle())
+            Spacer(minLength: 0)
+            lever("Auto accept", app.autoReadyCheckEnabled) { app.autoReadyCheckEnabled.toggle() }
+            lever("Offline", app.appearOfflineEnabled) { Task { await app.setAppearOffline(!app.appearOfflineEnabled) } }
+            lever("Mini panel", FloatingChampSelectController.shared.isVisible) { app.toggleFloatingChampSelect() }
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func lever(_ title: String, _ isOn: Bool, _ action: @escaping () -> Void) -> some View {
+        Button { withAnimation(AppTheme.skin.select) { action() } } label: {
+            VStack(spacing: 6) {
+                Text(title).font(AppTheme.font(13)).foregroundStyle(isOn ? AppTheme.inkPrimary : AppTheme.inkSecondary)
+                SkinToggle(isOn: isOn, height: 17)
+            }
+            .fixedSize()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    // MARK: - Expanded Minimal Content
-
-    @ViewBuilder
-    private var expandedContent: some View {
-        switch currentState {
-        case .readyCheck:
-            minimalReadyCheckBar
-        case .champSelect:
-            minimalChampSelectGrid
-        case .standby:
-            minimalStandbyBar
-        case .matchmaking:
-            EmptyView()
-        }
-    }
-
-    // 1. Ultra-Small Ready Check (Match Found + subtle accent ✓ / quiet ✕)
-    private var minimalReadyCheckBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(subtleAccent)
-                    .frame(width: 5, height: 5)
-                Text("Match Found")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.9))
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 6)
-
-            Button {
-                Task { await appState.acceptReadyCheckNow() }
-            } label: {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(Color.black)
-                    .frame(width: 34, height: 22)
-                    .background(subtleAccent)
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Accept Match")
-
-            Button {
-                Task { await appState.declineReadyCheckNow() }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.75))
-                    .frame(width: 30, height: 22)
-                    .background(Color.white.opacity(0.10))
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Decline Match")
-        }
-        .padding(.top, 3)
-    }
-
-    // 2. Zero-Scroll Compact Champ Select Portrait Grid (Click notch above to collapse/expand)
-    private var minimalChampSelectGrid: some View {
-        let localId = localChampionId
-        let allIds = champSelectAllIds
-
-        return Group {
-            if allIds.isEmpty {
-                Text("No bench champions")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.45))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 3)
-            } else {
-                let columns = Array(
-                    repeating: GridItem(.fixed(32), spacing: 5),
-                    count: champGridColumns
-                )
-                LazyVGrid(columns: columns, alignment: .center, spacing: 5) {
-                    ForEach(allIds, id: \.self) { cid in
-                        let champ = appState.staticData.championsById[cid]
-                        let isHeld = (cid == localId)
-                        let isTarget = !appState.targetTitleChallenges(for: cid).isEmpty
-                        let tier = appState.opggMayhemById[cid]?.tierLabel
-
-                        Button {
-                            if !isHeld {
-                                Task { await appState.benchSwap(championId: cid) }
-                            }
-                        } label: {
-                            ZStack(alignment: .bottomTrailing) {
-                                ChampionAvatarView(
-                                    champion: champ,
-                                    size: 30,
-                                    borderColor: isHeld ? subtleAccent : Color.white.opacity(0.14)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .opacity(isHeld ? 1.0 : 0.90)
-
-                                if isTarget {
-                                    Circle()
-                                        .fill(subtleAccent)
-                                        .frame(width: 5.5, height: 5.5)
-                                        .overlay(Circle().stroke(pitchBlack, lineWidth: 1))
-                                        .offset(x: -1, y: -1)
-                                }
-                            }
-                            .frame(width: 32, height: 32)
-                        }
-                        .buttonStyle(.plain)
-                        .help(
-                            isHeld
-                                ? "Holding: \(champ?.name ?? "#\(cid)")"
-                                : "Swap to \(champ?.name ?? "#\(cid)")\(tier.map { " (\($0))" } ?? "")"
-                        )
-                    }
-                }
-                .padding(.top, 3)
-            }
-        }
-    }
-
-    // 3. Compact Pitch-Black Standby Bar (Click notch above to collapse/expand)
-    private var minimalStandbyBar: some View {
-        HStack(spacing: 6) {
-            minimalIconPill(icon: "macwindow", label: "App", active: false) {
-                AppDelegate.focusMainWindow()
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) { isExpanded = false }
-            }
-            minimalIconPill(icon: "checkmark.circle", label: "Auto", active: appState.autoReadyCheckEnabled) {
-                appState.autoReadyCheckEnabled.toggle()
-            }
-            minimalIconPill(icon: "eye.slash", label: "Offline", active: appState.appearOfflineEnabled) {
-                Task { await appState.setAppearOffline(!appState.appearOfflineEnabled) }
-            }
-            minimalIconPill(icon: "rectangle.on.rectangle", label: "HUD", active: FloatingChampSelectController.shared.isVisible) {
-                appState.toggleFloatingChampSelect()
-            }
-        }
-        .padding(.top, 3)
-    }
-
-    private func minimalIconPill(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(active ? subtleAccent : Color.white.opacity(0.75))
-                Text(label)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(active ? Color.white : Color.white.opacity(0.72))
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 24)
-            .background(active ? subtleAccent.opacity(0.14) : Color.white.opacity(0.07))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(active ? subtleAccent.opacity(0.35) : Color.clear, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func formattedQueueElapsed(now: Date) -> String {
-        let start = appState.queueStartDate ?? now
-        let secs = max(0, Int(now.timeIntervalSince(start)))
-        return String(format: "%02d:%02d", secs / 60, secs % 60)
+        .accessibilityLabel("\(title), \(isOn ? "on" : "off")")
     }
 }

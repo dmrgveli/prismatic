@@ -29,7 +29,9 @@ public enum AppSection: String, CaseIterable, Identifiable, Sendable {
 @Observable
 public final class AppState {
     // Navigation & Active Game Mode
-    public var selectedMode: AppGameMode = .aram
+    public var selectedMode: AppGameMode = .aram {
+        didSet { ThemeState.shared.mode = selectedMode }
+    }
     public var selectedSection: AppSection = .champSelect
 
     // Connection & Player
@@ -54,6 +56,7 @@ public final class AppState {
     }
 
     public func exitPlayerInspection() {
+        inspectionGeneration &+= 1
         inspectedPlayerReport = nil
         isShowingPlayerLookup = false
         pendingPlayerLookupQuery = nil
@@ -67,6 +70,17 @@ public final class AppState {
     public func declineReadyCheckNow() async {
         guard isConnected else { return }
         try? await lcuService.declineReadyCheck()
+    }
+
+    /// Recovers frozen/laggy League Client UI on macOS without logging out or breaking party.
+    public func restartClientUX() async {
+        guard isConnected else { return }
+        do {
+            try await lcuService.restartClientUX()
+            lastStatusBanner = "The League client is restarting."
+        } catch {
+            lastStatusBanner = "The client could not be restarted: \(error.localizedDescription)"
+        }
     }
 
     /// Timestamp when the player entered Matchmaking queue (for live Notch Dynamic Island queue timer).
@@ -134,6 +148,9 @@ public final class AppState {
     public var opggMetaPatch: String = ""
     public var requestedMetaSubTab: String?
     public var requestedMetaChampionId: Int?
+    public var requestedArchiveSubTab: String? = nil
+    /// The match shown over the page.
+    public var openedMatch: ArchivedMatch? = nil
 
     // UI Feedback & Status
     public var isSyncingHistory: Bool = false
@@ -197,6 +214,7 @@ public final class AppState {
     public let lcuClient = LCUClient()
     public let lcuService: LCUService
     public let archiveStore = LocalArchiveStore()
+    public let benchDecisionStore: BenchDecisionStore
     private let webSocket = LCUWebSocketClient()
     private let cdragon = CommunityDragonService()
 
@@ -205,6 +223,12 @@ public final class AppState {
     private var honorRetryTask: Task<Void, Never>?
     private var challengeDeltaTask: Task<Void, Never>?
     private var liveGameRetryTask: Task<Void, Never>?
+    private var wsConsumerTask: Task<Void, Never>?
+    private var wsEventContinuation: AsyncStream<LCUWebSocketEvent>.Continuation?
+    private var didStart: Bool = false
+    private var isAttemptingConnect: Bool = false
+    private var lastConnectedPuuid: String?
+    private var inspectionGeneration: Int = 0
     private var lastChampSelectChampionId: Int = 0
     private var didAutoSwitchForCurrentMatch: Bool = false
     private var preMatchChallengeSnapshot: [Int64: LCUChallenge] = [:]
@@ -213,6 +237,22 @@ public final class AppState {
     private var lastAutoSwappedChampionId: Int?
     private var lastHonoredPuuid: String?
     private var honoredGameIds: Set<Int64> = []
+
+    @ObservationIgnored
+    private let analyticsCache = AnalyticsCacheBox()
+
+    private final class AnalyticsCacheBox {
+        var snapshots: [String: ArchiveAnalyticsSnapshot] = [:]
+        var snapshotOrder: [String] = []
+        var rankedProfiles: [String: MayhemRankedProfile] = [:]
+        var rankedOrder: [String] = []
+        var compCoverageKey: String = ""
+        var compCoverageValue: DraftCompCoverage?
+        var benchFixesKey: String = ""
+        var benchFixesValue: [Int: BenchFixRecommendation] = [:]
+        var counterAdviceKey: String = ""
+        var counterAdviceValue: [LiveCounterAdvice] = []
+    }
 
     private enum Keys {
         static let favorites = "mc.favoriteChampionIds"
@@ -232,8 +272,9 @@ public final class AppState {
         static let rememberedPremades = "mc.rememberedPremades"
     }
 
-    public init() {
+    public init(benchDecisionStore: BenchDecisionStore? = nil) {
         self.lcuService = LCUService(client: lcuClient)
+        self.benchDecisionStore = benchDecisionStore ?? BenchDecisionStore()
 
         let defaults = UserDefaults.standard
         let savedFavs = defaults.array(forKey: Keys.favorites) as? [Int] ?? []
@@ -269,9 +310,13 @@ public final class AppState {
     }
 
     public func start() {
+        guard !didStart else { return }
+        didStart = true
         archiveStore.load()
+        benchDecisionStore.load()
         loadSquadCacheFromDisk()
         syncNotchDynamicIslandVisibility()
+        SkinArtStore.shared.trim()
         Task { await refreshOPGGMeta(force: false) }
         Task {
             await refreshStaticData(force: false)
@@ -299,6 +344,16 @@ public final class AppState {
         favoriteChampionOrder.swapAt(idx, idx + 1)
     }
 
+    public func moveFavorite(championId: Int, toTargetChampionId targetId: Int) {
+        guard championId != targetId,
+              let fromIdx = favoriteChampionOrder.firstIndex(of: championId),
+              let toIdx = favoriteChampionOrder.firstIndex(of: targetId) else { return }
+        var updated = favoriteChampionOrder
+        let moved = updated.remove(at: fromIdx)
+        updated.insert(moved, at: toIdx)
+        favoriteChampionOrder = updated
+    }
+
     public func favoriteRank(for championId: Int) -> Int? {
         favoriteChampionOrder.firstIndex(of: championId).map { $0 + 1 }
     }
@@ -309,14 +364,14 @@ public final class AppState {
         self.targetTitleId = itemId
         self.targetTitleName = name
         self.targetTitleChallengeIds = feedingChallengeIds
-        self.lastStatusBanner = "Title Hunter locked onto «\(name)» — bench champions advancing it will be highlighted."
+        self.lastStatusBanner = "\(name) is your goal now. Champions on the bench that bring it closer are marked."
     }
 
     public func clearTargetTitle() {
         self.targetTitleId = 0
         self.targetTitleName = ""
         self.targetTitleChallengeIds = []
-        self.lastStatusBanner = "Target Title cleared."
+        self.lastStatusBanner = "You are not working on a title any more."
     }
 
     public func targetTitleChallenges(for championId: Int) -> [LCUChallenge] {
@@ -341,16 +396,16 @@ public final class AppState {
 
     public func setProfileBackground(skinId: Int, skinName: String) async {
         guard isConnected else {
-            self.lastStatusBanner = "Connect League Client first to change profile background."
+            self.lastStatusBanner = "Open the League client to change your profile background."
             return
         }
         isApplyingPreset = true
         defer { isApplyingPreset = false }
         do {
             try await lcuService.setProfileBackground(skinId: skinId)
-            self.lastStatusBanner = "Profile background set to \"\(skinName)\"."
+            self.lastStatusBanner = "\(skinName) is now behind your profile."
         } catch {
-            self.lastStatusBanner = "Failed to set background: \(error.localizedDescription)"
+            self.lastStatusBanner = "The background could not be changed: \(error.localizedDescription)"
         }
     }
 
@@ -374,8 +429,8 @@ public final class AppState {
         self.appearOfflineEnabled = enabled
         guard isConnected else {
             self.lastStatusBanner = enabled
-                ? "Appear Offline armed — will apply automatically when League Client connects."
-                : "Appear Offline disabled."
+                ? "You will appear offline as soon as the client starts."
+                : "Your friends will see you online."
             return
         }
         let target: ChatAvailability = enabled ? .offline : .chat
@@ -383,10 +438,10 @@ public final class AppState {
             try await lcuService.setChatAvailability(target)
             self.currentChatAvailability = target.rawValue
             self.lastStatusBanner = enabled
-                ? "Appear Offline ON — you now appear offline to friends."
-                : "Appear Offline OFF — status restored to Online."
+                ? "Your friends now see you as offline."
+                : "Your friends see you online again."
         } catch {
-            self.lastStatusBanner = "Failed to update chat status: \(error.localizedDescription)"
+            self.lastStatusBanner = "Your status could not be changed: \(error.localizedDescription)"
         }
     }
 
@@ -401,11 +456,13 @@ public final class AppState {
             await mergeLiveClientAugments()
         }
         if force {
-            self.lastStatusBanner = "Updated \(staticData.championsById.count) champions, \(staticData.aramBalancesByNameLower.count) ARAM balances, \(staticData.augmentsById.count) augments."
+            self.lastStatusBanner = "Champions, augments and ARAM changes are up to date."
         }
     }
 
     // MARK: - Unified Live OP.GG Meta (Ranked Rift · Classic ARAM · ARAM: Mayhem · Arena)
+
+    public func abilityIcons(for championId: Int) async -> [URL] { await cdragon.fetchAbilityIcons(championId: championId) }
 
     public func openMetaChampionDetail(_ championId: Int) {
         requestedMetaChampionId = championId
@@ -419,9 +476,7 @@ public final class AppState {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         self.pendingPlayerLookupQuery = trimmed
-        withAnimation(.easeOut(duration: 0.16)) {
-            self.isShowingPlayerLookup = true
-        }
+        withAnimation(AppTheme.skin.turnTiming) { self.isShowingPlayerLookup = true }
     }
 
     public func refreshOPGGMeta(force: Bool = false) async {
@@ -452,7 +507,7 @@ public final class AppState {
             }
         }
         if force {
-            self.lastStatusBanner = "Updated OP.GG Meta (\(opggMayhemChampions.count) Mayhem, \(opggAramChampions.count) ARAM, \(opggRankedEntries.count) Rift, \(opggArenaChampions.count) Arena)."
+            self.lastStatusBanner = "The tier lists are up to date."
         }
     }
 
@@ -507,7 +562,10 @@ public final class AppState {
 
     private func saveSquadCacheToDisk() {
         guard let data = try? JSONEncoder().encode(squadMembers) else { return }
-        try? data.write(to: squadCacheURL, options: .atomic)
+        let url = squadCacheURL
+        Task.detached(priority: .utility) {
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     public func addSquadMember(_ rawRiotId: String) {
@@ -536,75 +594,91 @@ public final class AppState {
     public func syncSquadLeague(forceRefreshAll: Bool = false) async {
         guard isConnected, !isSyncingSquad else { return }
         isSyncingSquad = true
-        defer {
-            isSyncingSquad = false
-            squadSyncStatus = nil
-        }
 
-        var targetIds: [String] = []
-        if let me = currentSummoner?.riotIdDisplay, !me.isEmpty {
-            targetIds.append(me)
-        }
-        for rid in squadRiotIds {
-            if !targetIds.contains(where: { $0.caseInsensitiveCompare(rid) == .orderedSame }) {
-                targetIds.append(rid)
-            }
-        }
-
-        var updatedMap = Dictionary(uniqueKeysWithValues: squadMembers.map { ($0.riotId.lowercased(), $0) })
-        var fetchedCount = 0
-
-        for (idx, rid) in targetIds.enumerated() {
-            if Task.isCancelled { break }
-            let key = rid.lowercased()
-
-            // Reuse disk-cached full match history unless user explicitly requested a re-sync!
-            if !forceRefreshAll, let existing = updatedMap[key], !existing.matches.isEmpty {
-                continue
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isSyncingSquad = false
+                self.squadSyncStatus = nil
+                self.squadSyncTask = nil
             }
 
-            if let record = await fetchFullSquadMemberRecord(riotId: rid, index: idx + 1, total: targetIds.count) {
-                updatedMap[record.riotId.lowercased()] = record
-                updatedMap.removeValue(forKey: key)
-                updatedMap[record.riotId.lowercased()] = record
-                // Update canonical Riot ID casing in saved roster if needed
-                if let existingIdx = squadRiotIds.firstIndex(where: { $0.caseInsensitiveCompare(rid) == .orderedSame }) {
-                    squadRiotIds[existingIdx] = record.riotId
-                    UserDefaults.standard.set(squadRiotIds, forKey: "prismatic.squadRiotIds")
+            var targetIds: [String] = []
+            if let me = self.currentSummoner?.riotIdDisplay, !me.isEmpty {
+                targetIds.append(me)
+            }
+            for rid in self.squadRiotIds {
+                if !targetIds.contains(where: { $0.caseInsensitiveCompare(rid) == .orderedSame }) {
+                    targetIds.append(rid)
                 }
-                self.squadMembers = Array(updatedMap.values)
-                saveSquadCacheToDisk()
-                fetchedCount += 1
             }
-        }
 
-        self.squadMembers = targetIds.compactMap { rid in
-            updatedMap.values.first(where: { $0.riotId.caseInsensitiveCompare(rid) == .orderedSame })
+            var updatedMap = Dictionary(uniqueKeysWithValues: self.squadMembers.map { ($0.riotId.lowercased(), $0) })
+            var fetchedCount = 0
+
+            for (idx, rid) in targetIds.enumerated() {
+                if Task.isCancelled { break }
+                let key = rid.lowercased()
+
+                // Reuse disk-cached full match history unless user explicitly requested a re-sync!
+                if !forceRefreshAll, let existing = updatedMap[key], !existing.matches.isEmpty {
+                    continue
+                }
+
+                if let record = await self.fetchFullSquadMemberRecord(riotId: rid, index: idx + 1, total: targetIds.count) {
+                    if Task.isCancelled { break }
+                    updatedMap.removeValue(forKey: key)
+                    updatedMap[record.riotId.lowercased()] = record
+                    // Update canonical Riot ID casing in saved roster if needed
+                    if let existingIdx = self.squadRiotIds.firstIndex(where: { $0.caseInsensitiveCompare(rid) == .orderedSame }) {
+                        self.squadRiotIds[existingIdx] = record.riotId
+                        UserDefaults.standard.set(self.squadRiotIds, forKey: "prismatic.squadRiotIds")
+                    }
+                    self.squadMembers = Array(updatedMap.values)
+                    self.saveSquadCacheToDisk()
+                    fetchedCount += 1
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            self.squadMembers = targetIds.compactMap { rid in
+                updatedMap.values.first(where: { $0.riotId.caseInsensitiveCompare(rid) == .orderedSame })
+            }
+            self.saveSquadCacheToDisk()
+            self.lastStatusBanner = fetchedCount > 0
+                ? "Read the games of \(fetchedCount) \(fetchedCount == 1 ? "player" : "players")."
+                : "Everybody's games are already here."
         }
-        saveSquadCacheToDisk()
-        self.lastStatusBanner = fetchedCount > 0
-            ? "Squad synced & cached: \(fetchedCount) member(s) updated with full match history."
-            : "All squad members are already cached locally. Click Re-Sync on any player to refresh."
+        self.squadSyncTask = task
+        await task.value
     }
 
     public func refreshSingleSquadMember(_ riotId: String) async {
         guard isConnected, !isSyncingSquad else { return }
         isSyncingSquad = true
-        defer {
-            isSyncingSquad = false
-            squadSyncStatus = nil
-        }
 
-        if let record = await fetchFullSquadMemberRecord(riotId: riotId, index: 1, total: 1) {
-            squadMembers.removeAll { $0.riotId.caseInsensitiveCompare(riotId) == .orderedSame || $0.puuid == record.puuid }
-            squadMembers.append(record)
-            saveSquadCacheToDisk()
-            lastStatusBanner = "Updated full history for \(record.riotId) (\(record.matches.count) matches cached)."
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isSyncingSquad = false
+                self.squadSyncStatus = nil
+                self.squadSyncTask = nil
+            }
+
+            if let record = await self.fetchFullSquadMemberRecord(riotId: riotId, index: 1, total: 1),
+               !Task.isCancelled {
+                self.squadMembers.removeAll { $0.riotId.caseInsensitiveCompare(riotId) == .orderedSame || $0.puuid == record.puuid }
+                self.squadMembers.append(record)
+                self.saveSquadCacheToDisk()
+                self.lastStatusBanner = "Read \(record.matches.count.formatted()) games of \(record.riotId)."
+            }
         }
+        self.squadSyncTask = task
+        await task.value
     }
 
     private func fetchFullSquadMemberRecord(riotId: String, index: Int, total: Int) async -> SquadMemberRecord? {
-        squadSyncStatus = "Fetching full history for \(riotId) (\(index)/\(total))..."
+        squadSyncStatus = total > 1 ? "Reading the games of \(riotId), player \(index) of \(total)" : "Reading the games of \(riotId)"
 
         if let me = currentSummoner, riotId.caseInsensitiveCompare(me.riotIdDisplay) == .orderedSame {
             let myRanked = await lcuService.getRankedStats(puuid: me.puuid) ?? localRankedStats
@@ -617,9 +691,9 @@ public final class AppState {
                 let res = await MatchArchiveService.fetchMultiModeMatchesForPlayer(
                     lcu: lcuService,
                     puuid: me.puuid,
-                    maxGames: 2000,
+                    maxGames: .max,
                     onProgress: { scanned, found in
-                        self.squadSyncStatus = "\(me.riotIdDisplay) (\(index)/\(total)): \(scanned) scanned · \(found) matches..."
+                        self.squadSyncStatus = "\(me.riotIdDisplay): \(scanned.formatted()) games read, \(found.formatted()) kept"
                     }
                 )
                 myMatches = res.matches
@@ -642,9 +716,9 @@ public final class AppState {
         let res = await MatchArchiveService.fetchMultiModeMatchesForPlayer(
             lcu: lcuService,
             puuid: summoner.puuid,
-            maxGames: 2000,
+            maxGames: .max,
             onProgress: { scanned, found in
-                self.squadSyncStatus = "\(summoner.riotIdDisplay) (\(index)/\(total)): \(scanned) scanned · \(found) matches..."
+                self.squadSyncStatus = "\(summoner.riotIdDisplay): \(scanned.formatted()) games read, \(found.formatted()) kept"
             }
         )
         return SquadMemberRecord(
@@ -665,6 +739,9 @@ public final class AppState {
 
     public func lookupPlayer(query: String) async throws -> PlayerLookupReport {
         guard isConnected else { throw LCUError.notConnected }
+        inspectionGeneration &+= 1
+        let gen = inspectionGeneration
+
         let summoner = try await lcuService.lookupSummoner(query: query)
         async let rankedTask = lcuService.getRankedStats(puuid: summoner.puuid)
         async let masteryTask = lcuService.getChampionMastery(puuid: summoner.puuid)
@@ -686,22 +763,26 @@ public final class AppState {
             totalScanned: fetched.totalScanned,
             reachedHistoryEnd: fetched.reachedEnd
         )
-        self.inspectedPlayerReport = result
+        if inspectionGeneration == gen {
+            self.inspectedPlayerReport = result
+        }
         return result
     }
 
     public func loadFullHistoryForPlayer(
         report: PlayerLookupReport,
-        maxGames: Int = 2000,
+        maxGames: Int = .max,
         onProgress: @escaping @MainActor (_ updated: PlayerLookupReport, _ status: String) -> Void
     ) async -> PlayerLookupReport {
         guard isConnected else { return report }
+        let gen = inspectionGeneration
         let fetched = await MatchArchiveService.fetchRecentAramMatchesForPlayer(
             lcu: lcuService,
             puuid: report.summoner.puuid,
             maxGames: maxGames,
             includeAllModes: true,
-            onProgress: { scanned, matches, status in
+            onProgress: { [weak self] scanned, matches, status in
+                guard let self, self.inspectionGeneration == gen else { return }
                 let partial = PlayerLookupReport(
                     summoner: report.summoner,
                     ranked: report.ranked,
@@ -724,7 +805,9 @@ public final class AppState {
             totalScanned: fetched.totalScanned,
             reachedHistoryEnd: fetched.reachedEnd
         )
-        self.inspectedPlayerReport = final
+        if self.inspectionGeneration == gen {
+            self.inspectedPlayerReport = final
+        }
         return final
     }
 
@@ -768,6 +851,10 @@ public final class AppState {
     }
 
     public func attemptConnect() async {
+        guard !isAttemptingConnect else { return }
+        isAttemptingConnect = true
+        defer { isAttemptingConnect = false }
+
         let customPath = customLockfilePath
         guard let creds = await LCUDiscovery.discoverAsync(customLockfilePath: customPath.isEmpty ? nil : customPath) else {
             self.isConnected = false
@@ -779,6 +866,17 @@ public final class AppState {
         do {
             let summoner = try await lcuService.getCurrentSummoner()
             let phase = try await lcuService.getGameflowPhase()
+
+            if let prevPuuid = lastConnectedPuuid, prevPuuid != summoner.puuid {
+                preMatchChallengeSnapshot.removeAll()
+                lastMatchChallengeDeltas.removeAll()
+                lastMatchChallengeUpdatedAt = nil
+                honoredGameIds.removeAll()
+                lastHonoredPuuid = nil
+                lastAutoSwappedChampionId = nil
+                championMasteryById.removeAll()
+            }
+            lastConnectedPuuid = summoner.puuid
 
             self.currentSummoner = summoner
             self.isConnected = true
@@ -798,12 +896,12 @@ public final class AppState {
             }
             await handlePhaseTransition(to: phase)
 
+            startWebSocketEventConsumer()
+            let continuation = wsEventContinuation
             await webSocket.connect(
                 credentials: creds,
-                onEvent: { [weak self] event in
-                    Task { @MainActor [weak self] in
-                        await self?.handleWebSocketEvent(event)
-                    }
+                onEvent: { event in
+                    continuation?.yield(event)
                 },
                 onDisconnect: { [weak self] in
                     Task { @MainActor [weak self] in
@@ -817,12 +915,46 @@ public final class AppState {
         }
     }
 
+    private func startWebSocketEventConsumer() {
+        wsConsumerTask?.cancel()
+        wsEventContinuation?.finish()
+
+        let (stream, continuation) = AsyncStream.makeStream(of: LCUWebSocketEvent.self)
+        self.wsEventContinuation = continuation
+        self.wsConsumerTask = Task { @MainActor [weak self] in
+            for await event in stream {
+                guard !Task.isCancelled, let self else { break }
+                await self.handleWebSocketEvent(event)
+            }
+        }
+    }
+
     private func handleDisconnect() {
+        wsConsumerTask?.cancel()
+        wsConsumerTask = nil
+        wsEventContinuation?.finish()
+        wsEventContinuation = nil
+
+        liveGameRetryTask?.cancel()
+        liveGameRetryTask = nil
+        honorRetryTask?.cancel()
+        honorRetryTask = nil
+        challengeDeltaTask?.cancel()
+        challengeDeltaTask = nil
+
         self.isConnected = false
         self.gameflowPhase = .unknown
+        self.queueStartDate = nil
+        self.lobbySession = nil
         self.champSelectSession = nil
         self.liveGameSession = nil
+        self.swapInFlightChampionId = nil
+        self.lastAutoSwappedChampionId = nil
+        self.manualSwapOverrideInSession = false
+        self.alertedBenchFavoritesInSession.removeAll()
         self.connectionStatusText = "League Client disconnected"
+        FloatingChampSelectController.shared.hide()
+        syncNotchDynamicIslandVisibility()
     }
 
     // MARK: - WebSocket Event Handling
@@ -836,6 +968,7 @@ public final class AppState {
             }
 
         case "/lol-gameflow/v1/session":
+            attachLiveGameToBenchDecision(event.data)
             if event.eventType != "Delete",
                let parsed = LiveGameSession.parse(
                    fromGameflowSessionData: event.data,
@@ -910,7 +1043,7 @@ public final class AppState {
                     lcu: lcuService,
                     eog: eog,
                     puuid: puuid,
-                    premadeNames: currentPremades.names,
+                    premadeNames: effectivePremades.names,
                     archiveStore: archiveStore
                 )
             }
@@ -944,6 +1077,7 @@ public final class AppState {
         }
         syncNotchDynamicIslandVisibility()
         guard oldPhase != newPhase else { return }
+        recordBenchDecision(for: newPhase)
 
         switch newPhase {
         case .lobby:
@@ -1030,8 +1164,45 @@ public final class AppState {
         }
     }
 
+    // MARK: - Bench Decision Log
+
+    private func recordBenchDecision(for phase: GameflowPhase) {
+        switch phase {
+        case .gameStart, .inProgress, .reconnect:
+            benchDecisionStore.commitDraft(
+                accountPuuid: currentSummoner?.puuid ?? "",
+                queueId: lobbySession?.queueId ?? 0,
+                gameMode: lobbySession?.gameConfig?.gameMode ?? ""
+            )
+        case .none, .lobby, .matchmaking, .readyCheck:
+            benchDecisionStore.discardDraft()
+        default:
+            break
+        }
+    }
+
+    private func attachLiveGameToBenchDecision(_ data: Data) {
+        guard let gameId = BenchDecisionEngine.gameId(fromGameflowSessionData: data) else { return }
+        let live = LiveGameSession.parse(
+            fromGameflowSessionData: data,
+            localPuuid: currentSummoner?.puuid,
+            localSummonerId: currentSummoner?.summonerId
+        )
+        benchDecisionStore.attachLiveGame(gameId: gameId, queueId: live?.queueId ?? 0, gameMode: live?.gameMode ?? "")
+    }
+
+    /// The connected account's log, or the most recently logged account's while the client is closed.
+    public var activeBenchDecisions: [BenchDecision] {
+        let all = benchDecisionStore.decisions
+        guard let puuid = currentSummoner?.puuid ?? all.last?.accountPuuid else { return [] }
+        return all.filter { $0.accountPuuid == puuid }
+    }
+
     private func updateChampSelectSession(_ session: ChampSelectSession) {
         self.champSelectSession = session
+        if !isInActiveGameplay {
+            benchDecisionStore.observe(session)
+        }
         if let cid = session.localPlayer?.championId, cid > 0 {
             self.lastChampSelectChampionId = cid
         }
@@ -1070,6 +1241,12 @@ public final class AppState {
 
     // MARK: - Actions
 
+    /// True after a swap by hand: auto-swap leaves the rest of this champ select alone.
+    public var isAutoSwapPaused: Bool { manualSwapOverrideInSession }
+
+    /// Stay on the champion in hand until this champ select is over.
+    public func keepCurrentChampion() { manualSwapOverrideInSession = true }
+
     public func benchSwap(championId: Int, isAutomatic: Bool = false) async {
         if !isAutomatic {
             manualSwapOverrideInSession = true
@@ -1079,13 +1256,13 @@ public final class AppState {
         do {
             try await lcuService.benchSwap(championId: championId)
             if isAutomatic, let name = staticData.championsById[championId]?.name {
-                self.lastStatusBanner = "Auto-swapped to priority favorite: \(name)"
+                self.lastStatusBanner = "Took \(name) from the bench for you."
             }
         } catch {
             if isAutomatic {
                 lastAutoSwappedChampionId = nil
             } else {
-                self.lastStatusBanner = "Swap failed: \(error.localizedDescription)"
+                self.lastStatusBanner = "The swap did not work: \(error.localizedDescription)"
             }
         }
     }
@@ -1101,9 +1278,7 @@ public final class AppState {
                     mapId: lobby.gameConfig?.mapId
                 )
                 if detected != selectedMode {
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                        self.selectedMode = detected
-                    }
+                    withAnimation(AppTheme.skin.turnTiming) { self.selectedMode = detected }
                 }
             }
             let premades = AutomationEngine.extractPremades(
@@ -1141,15 +1316,16 @@ public final class AppState {
     public func refreshLiveGameSession() async -> Bool {
         var best: LiveGameSession? = nil
         if isConnected,
-           let data = try? await lcuService.getGameflowSessionRawData(),
-           let parsed = LiveGameSession.parse(
-               fromGameflowSessionData: data,
-               localPuuid: currentSummoner?.puuid,
-               localSummonerId: currentSummoner?.summonerId,
-               fallbackLocalChampionId: lastChampSelectChampionId
-           ),
-           parsed.isValid {
-            best = parsed
+           let data = try? await lcuService.getGameflowSessionRawData() {
+            attachLiveGameToBenchDecision(data)
+            if let parsed = LiveGameSession.parse(
+                fromGameflowSessionData: data,
+                localPuuid: currentSummoner?.puuid,
+                localSummonerId: currentSummoner?.summonerId,
+                fallbackLocalChampionId: lastChampSelectChampionId
+            ), parsed.isValid {
+                best = parsed
+            }
         }
 
         // If LCU returned incomplete teams (<5 on either side) or nil, also consult Riot official local Live Client Data API (127.0.0.1:2999)
@@ -1300,7 +1476,7 @@ public final class AppState {
         presetName: String? = nil
     ) async {
         guard isConnected else {
-            self.lastStatusBanner = "Connect to League Client first to apply profile presets."
+            self.lastStatusBanner = "Open the League client to change your profile."
             return
         }
         isApplyingPreset = true
@@ -1318,12 +1494,12 @@ public final class AppState {
             try await lcuService.updateChallengePreferences(req)
             await refreshChallengePreferencesData()
             if let presetName {
-                self.lastStatusBanner = "Applied preset \"\(presetName)\" to League Client."
+                self.lastStatusBanner = "\(presetName) is on your profile now."
             } else {
-                self.lastStatusBanner = "Updated Challenge tokens & title."
+                self.lastStatusBanner = "Your tokens and title are saved."
             }
         } catch {
-            self.lastStatusBanner = "Failed to update preferences: \(error.localizedDescription)"
+            self.lastStatusBanner = "Your profile could not be saved: \(error.localizedDescription)"
         }
     }
 
@@ -1332,7 +1508,7 @@ public final class AppState {
             challengeIds: [],
             titleId: "",
             bannerAccent: challengeSummary?.bannerId ?? "",
-            presetName: "Cleared (Empty Tokens & Title)"
+            presetName: "An empty profile"
         )
     }
 
@@ -1356,12 +1532,12 @@ public final class AppState {
 
     public func syncHistoryFromClient() async {
         guard isConnected, let puuid = currentSummoner?.puuid else {
-            self.lastStatusBanner = "Connect to League Client first to sync history."
+            self.lastStatusBanner = "Open the League client to fetch your matches."
             return
         }
         syncHistoryTask?.cancel()
         isSyncingHistory = true
-        syncProgressText = "Starting full SGP history sync..."
+        syncProgressText = "Asking for your matches"
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1376,14 +1552,14 @@ public final class AppState {
                     lcu: self.lcuService,
                     puuid: puuid,
                     archiveStore: self.archiveStore,
-                    maxGames: 5000,
+                    maxGames: .max,
                     onProgress: { [weak self] msg in
                         self?.syncProgressText = msg
                     }
                 )
-                self.lastStatusBanner = "\(result.sourceLabel): Scanned \(result.scannedCount) matches • \(result.importedCount) new (\(result.mayhemCount) Mayhem) • \(result.enrichedCount) enriched."
+                self.lastStatusBanner = result.importedCount == 0 ? "No new matches. All \(result.scannedCount.formatted()) were already here." : "\(result.importedCount.formatted()) new \(result.importedCount == 1 ? "match" : "matches") out of \(result.scannedCount.formatted())."
             } catch {
-                self.lastStatusBanner = "Sync failed: \(error.localizedDescription)"
+                self.lastStatusBanner = "The matches could not be fetched: \(error.localizedDescription)"
             }
         }
         self.syncHistoryTask = task
@@ -1392,7 +1568,7 @@ public final class AppState {
 
     public func cancelHistorySync() {
         syncHistoryTask?.cancel()
-        self.lastStatusBanner = "Sync stopped — all matches fetched so far were saved."
+        self.lastStatusBanner = "Stopped. The matches fetched so far are saved."
     }
 
     private func scheduleAutoHonorWithRetries() {
@@ -1417,7 +1593,7 @@ public final class AppState {
         guard autoHonorPremadesEnabled else { return true }
         let party = effectivePremades
         guard !party.isEmpty else {
-            self.lastHonorMessage = "Solo match — Auto Honor skipped."
+            self.lastHonorMessage = "you played without a party, so nobody was honored."
             return true
         }
 
@@ -1443,7 +1619,7 @@ public final class AppState {
                 if ballot.gameId > 0 { honoredGameIds.insert(ballot.gameId) }
                 return true
             }
-            self.lastHonorMessage = "No premade teammate eligible on honor ballot."
+            self.lastHonorMessage = "nobody from your party could be honored."
             return true
         }
 
@@ -1504,14 +1680,237 @@ public final class AppState {
         if !honoredNames.isEmpty {
             if ballot.gameId > 0 { honoredGameIds.insert(ballot.gameId) }
             if honoredNames.count == 1 {
-                self.lastHonorMessage = "Auto-honored premade: \(honoredNames[0])"
+                self.lastHonorMessage = "\(honoredNames[0]) got your vote."
             } else {
-                self.lastHonorMessage = "Auto-honored \(honoredNames.count) premades: \(honoredNames.joined(separator: ", "))"
+                self.lastHonorMessage = "\(honoredNames.formatted(.list(type: .and).locale(InterfaceLocale.current))) got your vote."
             }
             return true
         } else {
-            self.lastHonorMessage = "Auto Honor failed: \(lastError?.localizedDescription ?? "Unknown error")"
+            self.lastHonorMessage = "the client did not take the vote. \(lastError?.localizedDescription ?? "")".trimmingCharacters(in: .whitespaces)
             return false
         }
+    }
+
+    // MARK: - Memoized Archive Analytics Snapshots
+
+    private func archiveFingerprint(for matches: [ArchivedMatch], filterKey: String) -> String {
+        let inspectedPuuid = inspectedPlayerReport?.summoner.puuid ?? "local"
+        let storeRev = inspectedPlayerReport == nil ? archiveStore.revision : 0
+        let firstId = matches.first?.gameId ?? 0
+        let lastId = matches.last?.gameId ?? 0
+        return "\(filterKey)|\(inspectedPuuid)|r\(storeRev)|c\(matches.count)|f\(firstId)|l\(lastId)"
+    }
+
+    public func analyticsSnapshot(for matches: [ArchivedMatch], filterKey: String = "default") -> ArchiveAnalyticsSnapshot {
+        let key = archiveFingerprint(for: matches, filterKey: filterKey)
+        if let hit = analyticsCache.snapshots[key] {
+            return hit
+        }
+
+        let overview = MatchArchiveService.computeOverviewMetrics(matches)
+        let tilt = MatchArchiveService.computeSessionTiltMetrics(matches)
+        let sessions = MatchArchiveService.computeGamingSessions(matches)
+        let champs = MatchArchiveService.aggregateByChampion(matches)
+        let champMap = Dictionary(champs.map { ($0.championId, $0) }, uniquingKeysWith: { first, _ in first })
+        let lobbyMeta = MatchArchiveService.aggregateLobbyMetaChampions(matches, minGames: 3)
+        let lobbyMap = Dictionary(lobbyMeta.map { ($0.championId, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let snapshot = ArchiveAnalyticsSnapshot(
+            fingerprint: key,
+            overview: overview,
+            sessionTilt: tilt,
+            sessions: sessions,
+            championStats: champs,
+            championStatsById: champMap,
+            lobbyMetaChampions: lobbyMeta,
+            lobbyMetaById: lobbyMap
+        )
+
+        analyticsCache.snapshots[key] = snapshot
+        analyticsCache.snapshotOrder.removeAll { $0 == key }
+        analyticsCache.snapshotOrder.append(key)
+        if analyticsCache.snapshotOrder.count > 12, let oldest = analyticsCache.snapshotOrder.first {
+            analyticsCache.snapshotOrder.removeFirst()
+            analyticsCache.snapshots.removeValue(forKey: oldest)
+        }
+        return snapshot
+    }
+
+    public func analyticsSnapshot(forMode mode: AppGameMode? = nil, mayhemOnly: Bool = false) -> ArchiveAnalyticsSnapshot {
+        let base = activeArchiveMatches
+        let filtered: [ArchivedMatch]
+        let filterKey: String
+        if let mode {
+            if mode == .aram && mayhemOnly {
+                filtered = base.filter { $0.isAramMode && $0.isMayhem }
+                filterKey = "mode_\(mode.rawValue)_mayhem"
+            } else {
+                filtered = base.filter { $0.appMode == mode }
+                filterKey = "mode_\(mode.rawValue)"
+            }
+        } else if mayhemOnly {
+            filtered = base.filter(\.isMayhem)
+            filterKey = "all_mayhem"
+        } else {
+            filtered = base
+            filterKey = "all"
+        }
+        return analyticsSnapshot(for: filtered, filterKey: filterKey)
+    }
+
+    public func mayhemRankedProfile(for matches: [ArchivedMatch]) -> MayhemRankedProfile {
+        let key = "\(archiveFingerprint(for: matches, filterKey: "ranked"))|c\(staticData.championsById.count)|o\(opggAramById.count)"
+        if let hit = analyticsCache.rankedProfiles[key] {
+            return hit
+        }
+        let profile = MayhemRankedEngine.evaluate(
+            matches: matches,
+            championsById: staticData.championsById,
+            opggAramById: opggAramById
+        )
+        analyticsCache.rankedProfiles[key] = profile
+        analyticsCache.rankedOrder.removeAll { $0 == key }
+        analyticsCache.rankedOrder.append(key)
+        if analyticsCache.rankedOrder.count > 8, let oldest = analyticsCache.rankedOrder.first {
+            analyticsCache.rankedOrder.removeFirst()
+            analyticsCache.rankedProfiles.removeValue(forKey: oldest)
+        }
+        return profile
+    }
+
+    public var cachedOverviewMetrics: ArchiveOverviewMetrics {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").overview
+    }
+
+    public var cachedSessionTiltMetrics: SessionTiltMetrics {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").sessionTilt
+    }
+
+    public var cachedGamingSessions: [GamingSession] {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").sessions
+    }
+
+    public var cachedChampionStats: [ChampionArchiveStat] {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").championStats
+    }
+
+    public var cachedChampionStatsById: [Int: ChampionArchiveStat] {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").championStatsById
+    }
+
+    @ObservationIgnored private var arenaAugmentsSeen: (count: Int, latest: Int64, ids: Set<Int>) = (-1, 0, [])
+
+    /// The Arena's own augments and those both modes share, as far as your lobbies have shown them.
+    public var arenaAugmentsSorted: [MayhemAugment] {
+        let matches = archiveStore.matches
+        if arenaAugmentsSeen.count != matches.count || arenaAugmentsSeen.latest != (matches.first?.gameId ?? 0) {
+            arenaAugmentsSeen = (matches.count, matches.first?.gameId ?? 0, Set(matches.lazy.filter(\.isArena).flatMap { $0.augmentIds + $0.lobbySamples.flatMap(\.augmentIds) }))
+        }
+        return staticData.arenaAugmentsSorted(seen: arenaAugmentsSeen.ids)
+    }
+
+    public var cachedLobbyMetaChampions: [LobbyMetaChampionStat] {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").lobbyMetaChampions
+    }
+
+    public var cachedLobbyMetaById: [Int: LobbyMetaChampionStat] {
+        analyticsSnapshot(for: activeArchiveMatches, filterKey: "active").lobbyMetaById
+    }
+
+    public var cachedMayhemRankedProfile: MayhemRankedProfile {
+        mayhemRankedProfile(for: activeArchiveMatches)
+    }
+
+    // MARK: - Draft Comp Hole & Bench Fix-It Recommender
+
+    public func draftCompCoverage(for teamChampionIds: [Int]) -> DraftCompCoverage {
+        OPGGMetaService.evaluateDraftCompCoverage(
+            championIds: teamChampionIds,
+            championsById: staticData.championsById
+        )
+    }
+
+    public var champSelectCompCoverage: DraftCompCoverage? {
+        guard let session = champSelectSession else { return nil }
+        let teamIds = session.myTeam.map(\.championId).filter { $0 > 0 }
+        guard !teamIds.isEmpty else { return nil }
+        let key = "\(teamIds.map(String.init).joined(separator: ","))|c\(staticData.championsById.count)"
+        if analyticsCache.compCoverageKey == key, let cached = analyticsCache.compCoverageValue {
+            return cached
+        }
+        let evaluated = OPGGMetaService.evaluateDraftCompCoverage(
+            championIds: teamIds,
+            championsById: staticData.championsById
+        )
+        analyticsCache.compCoverageKey = key
+        analyticsCache.compCoverageValue = evaluated
+        return evaluated
+    }
+
+    public var benchFixRecommendationsById: [Int: BenchFixRecommendation] {
+        guard let session = champSelectSession else { return [:] }
+        let teamIds = session.myTeam.map(\.championId).filter { $0 > 0 }
+        let localId = session.localPlayer?.championId ?? 0
+        let benchIds = session.activeBench.map(\.championId).filter { $0 > 0 }
+        guard !teamIds.isEmpty, !benchIds.isEmpty else { return [:] }
+
+        let key = "\(teamIds.map(String.init).joined(separator: ","))|\(localId)|\(benchIds.map(String.init).joined(separator: ","))|c\(staticData.championsById.count)"
+        if analyticsCache.benchFixesKey == key {
+            return analyticsCache.benchFixesValue
+        }
+        let map = OPGGMetaService.recommendBenchFixesById(
+            myTeamChampionIds: teamIds,
+            localChampionId: localId,
+            benchChampionIds: benchIds,
+            championsById: staticData.championsById
+        )
+        analyticsCache.benchFixesKey = key
+        analyticsCache.benchFixesValue = map
+        return map
+    }
+
+    // MARK: - Live Enemy Counter-Item Advisor
+
+    public var liveEnemyCounterAdvice: [LiveCounterAdvice] {
+        guard let live = liveGameSession else { return [] }
+        let enemyIds = live.enemyTeamChampionIds.filter { $0 > 0 }
+        guard !enemyIds.isEmpty else { return [] }
+
+        let key = "\(enemyIds.map(String.init).joined(separator: ","))|c\(staticData.championsById.count)"
+        if analyticsCache.counterAdviceKey == key {
+            return analyticsCache.counterAdviceValue
+        }
+        let advice = OPGGMetaService.adviseEnemyCounters(
+            enemyChampionIds: enemyIds,
+            championsById: staticData.championsById
+        )
+        analyticsCache.counterAdviceKey = key
+        analyticsCache.counterAdviceValue = advice
+        return advice
+    }
+
+    // MARK: - Archive Backup Export & Import
+
+    public func exportArchiveBackupData() async throws -> Data {
+        try await archiveStore.exportBackupData()
+    }
+
+    public func exportArchiveBackup(to url: URL) async throws {
+        try await archiveStore.exportBackup(to: url)
+        self.lastStatusBanner = "\(archiveStore.matches.count.formatted()) matches are in the backup."
+    }
+
+    @discardableResult
+    public func importArchiveBackup(from url: URL) async throws -> ArchiveBackupImportResult {
+        let result = try await archiveStore.importBackup(from: url)
+        self.lastStatusBanner = "Read the backup: \(result.addedMatches.formatted()) new matches, \(result.totalMatchesAfter.formatted()) in all."
+        return result
+    }
+
+    @discardableResult
+    public func importArchiveBackup(data: Data) async throws -> ArchiveBackupImportResult {
+        let result = try await archiveStore.importBackup(from: data)
+        self.lastStatusBanner = "Read the backup: \(result.addedMatches.formatted()) new matches, \(result.totalMatchesAfter.formatted()) in all."
+        return result
     }
 }

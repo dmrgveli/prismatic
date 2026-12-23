@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CryptoKit
 
 // MARK: - Multi-Mode Architecture (ARAM / Summoner's Rift / Arena)
 
@@ -26,14 +27,6 @@ public enum AppGameMode: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
-    public var catalogCode: String {
-        switch self {
-        case .aram: return "CAT 101"
-        case .summonersRift: return "CAT 202"
-        case .arena: return "CAT 303"
-        }
-    }
-
     public var index: Int {
         switch self {
         case .aram: return 0
@@ -43,27 +36,7 @@ public enum AppGameMode: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 
     public var accent: Color {
-        switch self {
-        case .aram: return AppTheme.acidLime
-        case .summonersRift: return AppTheme.riftGold
-        case .arena: return AppTheme.arenaViolet
-        }
-    }
-
-    public var secondaryAccent: Color {
-        switch self {
-        case .aram: return AppTheme.cyan
-        case .summonersRift: return AppTheme.riftEmerald
-        case .arena: return AppTheme.arenaMagenta
-        }
-    }
-
-    public var modeTagline: String {
-        switch self {
-        case .aram: return "Howling Abyss & Mayhem"
-        case .summonersRift: return "Ranked Solo, Flex & Draft"
-        case .arena: return "2v2v2v2 Augments & Placements"
-        }
+        SkinPalette.of(ThemeState.shared.skin, self).accent
     }
 
     /// Maps a Riot queueId / gameMode to one of the 3 primary app modes.
@@ -85,7 +58,7 @@ public enum AppGameMode: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 private struct ActiveModeAccentKey: EnvironmentKey {
-    static let defaultValue: Color = AppTheme.acidLime
+    static var defaultValue: Color { AppTheme.accent }
 }
 
 public extension EnvironmentValues {
@@ -95,58 +68,161 @@ public extension EnvironmentValues {
     }
 }
 
-// MARK: - Matte Obsidian Catalog Design System
+// MARK: - Theme State
+
+/// Holds the look and the map currently on screen. Any view body that reads an `AppTheme` token is redrawn when it changes.
+@Observable
+public final class ThemeState: @unchecked Sendable {
+    public static let shared = ThemeState()
+    /// Written on the main actor only, by `AppState.selectedMode`.
+    public var mode: AppGameMode = .aram
+    private var chosen: AppSkin = AppSkin.stored {
+        didSet {
+            guard chosen != oldValue else { return }
+            UserDefaults.standard.set(chosen.rawValue, forKey: AppSkin.storageKey)
+        }
+    }
+    /// Set for the moment in which a picture is drawn in a skin that is not the chosen one.
+    @ObservationIgnored private var borrowed: AppSkin?
+
+    /// Written on the main actor only. Use `SkinSwitcher.select` to change it with its transition.
+    public var skin: AppSkin {
+        // Pictures are drawn on the main thread; a view that is being animated elsewhere keeps its own skin.
+        get { Thread.isMainThread ? borrowed ?? chosen : chosen }
+        set { chosen = newValue }
+    }
+
+    /// Draws something in another skin. The views on screen do not notice.
+    @MainActor func borrow<Result>(_ skin: AppSkin, _ work: () -> Result) -> Result {
+        let before = borrowed
+        borrowed = skin
+        defer { borrowed = before }
+        return work()
+    }
+    var palette: SkinPalette { SkinPalette.of(skin, mode) }
+    private init() {}
+}
+
+// MARK: - Design Tokens
 
 public enum AppTheme {
-    // Absorbent Matte Obsidian Surfaces
-    public static let canvas = Color(red: 0.047, green: 0.047, blue: 0.055)          // #0C0C0E
-    public static let panel = Color(red: 0.071, green: 0.071, blue: 0.082)           // #121215
-    public static let surface = Color(red: 0.090, green: 0.090, blue: 0.106)         // #17171B
-    public static let surfaceHover = Color(red: 0.125, green: 0.125, blue: 0.149)    // #202026
-    public static let hairline = Color(red: 0.153, green: 0.153, blue: 0.180)        // #27272E
-    public static let hairlineStrong = Color(red: 0.267, green: 0.267, blue: 0.306)  // #44444E
+    private static var palette: SkinPalette { ThemeState.shared.palette }
 
-    // Archival Plot Ink & Industrial Neutrals (WCAG AA/AAA)
-    public static let inkPrimary = Color(red: 0.937, green: 0.937, blue: 0.914)      // #EFEFE9 (~17.5:1)
-    public static let inkSecondary = Color(red: 0.675, green: 0.675, blue: 0.714)    // #ACACB6 (~8.5:1)
-    public static let inkMuted = Color(red: 0.549, green: 0.549, blue: 0.596)        // #8C8C98 (~5.3:1 on surface, 5.9:1 on canvas)
+    static var skin: AppSkin { ThemeState.shared.skin }
 
-    // Mode-Decoded Signal Accents
-    public static let acidLime = Color(red: 0.851, green: 0.976, blue: 0.373)        // #D9F95F (ARAM Signal)
-    public static let riftGold = Color(red: 0.910, green: 0.745, blue: 0.180)        // #E8BE2E (Rift Signal Yellow)
-    public static let riftEmerald = Color(red: 0.176, green: 0.831, blue: 0.533)     // #2DD488 (Positive Win/LP)
-    public static let arenaViolet = Color(red: 0.753, green: 0.518, blue: 0.988)     // #C084FC (Arena Signal Violet)
-    public static let arenaMagenta = Color(red: 0.925, green: 0.373, blue: 0.659)    // #EC5FA8 (Arena Secondary)
+    // Ground
+    public static var canvas: Color { palette.canvas }
+    public static var panel: Color { palette.panel }
+    public static var surface: Color { palette.surface }
+    public static var surfaceHover: Color { palette.surfaceHover }
+    public static var hairline: Color { palette.hairline }
+    public static var hairlineStrong: Color { palette.hairlineStrong }
 
-    // Industrial Semantic Signals
-    public static let crimson = Color(red: 0.863, green: 0.208, blue: 0.231)         // #DC353B (Signal Red)
-    public static let cyan = Color(red: 0.302, green: 0.580, blue: 0.941)            // #4D94F0 (Industrial Cobalt)
-    public static let inactiveCell = Color(red: 0.165, green: 0.165, blue: 0.196)    // #2A2A32
+    // Text
+    public static var inkPrimary: Color { palette.inkPrimary }
+    public static var inkSecondary: Color { palette.inkSecondary }
+    public static var inkMuted: Color { palette.inkMuted }
 
-    // Compatibility Aliases
-    public static let hextechGold = riftGold
-    public static let hextechGoldLight = Color(red: 0.96, green: 0.84, blue: 0.42)
-    public static let buffColor = acidLime
-    public static let nerfColor = crimson
-    public static let favoriteColor = acidLime
-    public static let premadeColor = cyan
+    /// The skin's highlight as text or a thin line. For areas use `accentFill`, with `onAccent` written on it.
+    public static var accent: Color { palette.accent }
+    public static var accentFill: Color { palette.accentFill }
+    public static var onAccent: Color { palette.onAccent }
+
+    /// Blue side: wins, buffs, anything that went your way.
+    public static var win: Color { palette.win }
+    /// Red side: losses, nerfs, threats, destructive actions.
+    public static var loss: Color { palette.loss }
+    /// Your party, in the game's own ally green.
+    public static var ally: Color { palette.ally }
+    /// Quiet secondary data.
+    public static var info: Color { palette.info }
+    public static var gold: Color { palette.gold }
+
+    public static var premadeColor: Color { palette.ally }
+    /// Magic damage next to physical damage, which is gold.
+    public static var magicDamage: Color { palette.prismatic }
+    public static var physicalDamage: Color { palette.gold }
+
+    /// The colour to fill an area with. Text accents are often too dark or too light for that.
+    static func fill(_ color: Color) -> Color {
+        palette.paint(color).map { Color(hex: $0) } ?? color
+    }
+
+    /// What to write on an area filled with `color`.
+    static func ink(on color: Color) -> Color {
+        if color == palette.accent || color == palette.accentFill { return palette.onAccent }
+        guard let hex = palette.paint(color) else { return palette.canvas }
+        func channel(_ shift: UInt32) -> Double { Double(hex >> shift & 0xFF) / 255 }
+        let light = 0.3 * channel(16) + 0.59 * channel(8) + 0.11 * channel(0)
+        return Color(hex: light > 0.5 ? palette.paper.ink : 0xFFF8E6)
+    }
+
+    // MARK: Type
+
+    /// UI text and numbers in the skin's own faces. Heavy text from 20 points up counts as a figure.
+    public static func font(_ asked: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        let heavy = weight == .semibold || weight == .bold || weight == .heavy || weight == .black
+        // Nothing in the app is set smaller than people can comfortably read.
+        let size = asked >= 14 ? asked : max(12.5, 14 - (14 - asked) * 0.5)
+        return SkinType.font(heavy ? (size >= 20 ? .figure : .strong) : .body, size)
+    }
+
+    /// Champion names and page titles.
+    public static func title(_ size: CGFloat) -> Font { SkinType.font(.display, size) }
+
+    /// The same for a name somebody else chose. Blackletter capitals cannot be read in a row, so "FILTRXN" or "ARAM" gets the text face of the glass.
+    static func name(_ size: CGFloat, _ text: String) -> Font {
+        guard skin == .stainedGlass, text.range(of: "\\p{Lu}{3,}", options: .regularExpression) != nil else { return title(size) }
+        return SkinType.font(.strong, size)
+    }
+
+    /// Section headings, navigation and tags.
+    static func label(_ size: CGFloat) -> Font { SkinType.font(.label, size) }
+
+    // MARK: Copy
+
+    private static let keptCaps: Set<String> = [
+        "WR", "KDA", "DPM", "AD", "AP", "CC", "DNA", "MMR", "LP", "MVP", "ACE", "ARAM", "OP", "GG", "SGP", "HUD", "CS", "LCU",
+        "PNG", "EUW", "ID", "KP", "HP", "QSS", "RD", "ADC", "AFK", "API", "JSON", "UX", "AOE", "MR", "II", "III", "IV", "NA", "KR"
+    ]
+    private static let properNouns: Set<String> = [
+        "MAYHEM", "RIFT", "ARENA", "SUMMONER", "LEAGUE", "RIOT", "PRISMATIC", "GOLD", "SILVER", "WOOD", "IRON", "BRONZE",
+        "PLATINUM", "EMERALD", "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER", "MYTHIC", "GLICKO", "TRUESKILL"
+    ]
+
+    /// Turns an ALL-CAPS label into sentence case, leaving game abbreviations and mixed-case names alone.
+    public static func sentenceCase(_ raw: String) -> String {
+        var result = ""
+        var word = ""
+        var isFirstWord = true
+        func flush() {
+            guard !word.isEmpty else { return }
+            let letters = word.filter(\.isLetter)
+            if letters.count >= 2, letters == letters.uppercased(), !word.contains(where: \.isNumber), !keptCaps.contains(word) {
+                let capitalise = isFirstWord || properNouns.contains(word)
+                result += capitalise ? word.prefix(1) + word.dropFirst().lowercased() : word.lowercased()
+            } else {
+                result += word
+            }
+            isFirstWord = false
+            word = ""
+        }
+        for character in raw {
+            if character.isLetter || character.isNumber || character == "#" {
+                word.append(character)
+            } else {
+                flush()
+                result.append(character)
+            }
+        }
+        flush()
+        return result.replacingOccurrences(of: "'S", with: "'s")
+    }
 
     // Augment Rarity
-    public static let raritySilver = Color(red: 0.69, green: 0.72, blue: 0.78)
-    public static let rarityGold = riftGold
-    public static let rarityPrismatic = arenaViolet
-
-    public static let prismaticBorderGradient = LinearGradient(
-        colors: [cyan, arenaViolet, arenaMagenta, riftGold],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-
-    public static let brassBorderGradient = LinearGradient(
-        colors: [hairlineStrong, hairline],
-        startPoint: .top,
-        endPoint: .bottom
-    )
+    public static var raritySilver: Color { palette.silver }
+    public static var rarityGold: Color { palette.gold }
+    public static var rarityPrismatic: Color { palette.prismatic }
 
     public static func color(for rarity: AugmentRarity) -> Color {
         switch rarity {
@@ -156,14 +232,14 @@ public enum AppTheme {
         }
     }
 
-    public static func color(forOPGGTier tier: Int, accent: Color = acidLime) -> Color {
+    public static func color(forOPGGTier tier: Int, accent: Color = AppTheme.accent) -> Color {
         switch tier {
         case 0: return accent
-        case 1: return cyan
+        case 1: return gold
         case 2: return inkPrimary
         case 3: return inkSecondary
         case 4: return inkMuted
-        default: return crimson
+        default: return loss
         }
     }
 
@@ -177,380 +253,300 @@ public enum AppTheme {
     }
 }
 
-// MARK: - Catalog Signature Primitives (Coded Spectrum Strip, Signal Readout & Segmented Tabs)
+// MARK: - Numbers
 
-/// Coded color-block spectrum strip.
-/// Brand mode displays the 5-block system key; row/card mode stays quiet until decoded by active selection.
-public struct SavilleSpectrumStrip: View {
-    let colors: [Color]
-    let isDecoded: Bool
-    let blockWidth: CGFloat
-    let blockHeight: CGFloat
-    let spacing: CGFloat
+/// The interface is English, so digits group the English way whatever the Mac's region is ("2,748", never "2.748" next to "66.1%").
+private let interfaceLocale = InterfaceLocale.current
 
-    public init(
-        colors: [Color],
-        isDecoded: Bool = true,
-        blockWidth: CGFloat = 10,
-        blockHeight: CGFloat = 5,
-        spacing: CGFloat = 2.5
-    ) {
-        self.colors = colors
-        self.isDecoded = isDecoded
-        self.blockWidth = blockWidth
-        self.blockHeight = blockHeight
+extension Int {
+    func formatted() -> String { formatted(.number.locale(interfaceLocale)) }
+}
+
+extension Int64 {
+    func formatted() -> String { formatted(.number.locale(interfaceLocale)) }
+}
+
+// MARK: - Layout
+
+/// Fills every row edge to edge. With 6 items and room for 5 it places 3 and 3, never 5 and a hole.
+public struct EvenGrid: Layout {
+    var minimum: CGFloat
+    var spacing: CGFloat
+
+    public init(minimum: CGFloat, spacing: CGFloat = 10) {
+        self.minimum = minimum
         self.spacing = spacing
     }
 
-    public static func brandMark(activeAccent: Color) -> SavilleSpectrumStrip {
-        SavilleSpectrumStrip(
-            colors: [
-                AppTheme.inkPrimary,   // Silver / White Augment
-                AppTheme.riftGold,     // Gold / Yellow Augment
-                AppTheme.arenaViolet   // Prismatic / Violet Augment
-            ],
-            isDecoded: true,
-            blockWidth: 6,
-            blockHeight: 11,
-            spacing: 2.5
-        )
+    private func rows(count: Int, width: CGFloat) -> [Range<Int>] {
+        guard count > 0 else { return [] }
+        let perRow = max(1, Int((width + spacing) / (minimum + spacing)))
+        let rowCount = (count + perRow - 1) / perRow
+        let base = count / rowCount, extra = count % rowCount
+        var start = 0
+        return (0..<rowCount).map { row in
+            let end = start + base + (row < extra ? 1 : 0)
+            defer { start = end }
+            return start..<end
+        }
     }
 
-    public static func rowCode(
-        accent: Color,
-        tierColor: Color,
-        isActive: Bool = false,
-        highlightFirst: Bool = false
-    ) -> SavilleSpectrumStrip {
-        SavilleSpectrumStrip(
-            colors: [accent, AppTheme.inkPrimary, AppTheme.cyan, AppTheme.crimson],
-            isDecoded: isActive,
-            blockWidth: 8,
-            blockHeight: 4,
-            spacing: 2
-        )
-    }
-
-    public var body: some View {
-        HStack(spacing: spacing) {
-            ForEach(Array(colors.enumerated()), id: \.offset) { idx, c in
-                Rectangle()
-                    .fill(isDecoded ? c : (idx == 0 ? c.opacity(0.45) : AppTheme.inactiveCell))
-                    .frame(width: blockWidth, height: blockHeight)
+    private func frames(width: CGFloat, subviews: Subviews) -> (frames: [CGRect], height: CGFloat) {
+        var result: [CGRect] = []
+        var y: CGFloat = 0
+        for row in rows(count: subviews.count, width: width) {
+            let itemWidth = (width - spacing * CGFloat(row.count - 1)) / CGFloat(row.count)
+            let height = row.map { subviews[$0].sizeThatFits(ProposedViewSize(width: itemWidth, height: nil)).height }.max() ?? 0
+            for (column, _) in row.enumerated() {
+                result.append(CGRect(x: CGFloat(column) * (itemWidth + spacing), y: y, width: itemWidth, height: height))
             }
+            y += height + spacing
+        }
+        return (result, max(y - spacing, 0))
+    }
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? (minimum * CGFloat(min(max(subviews.count, 1), 3)))
+        return CGSize(width: width, height: frames(width: width, subviews: subviews).height)
+    }
+
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, frames(width: bounds.width, subviews: subviews).frames) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
         }
     }
 }
 
-/// Discrete segmented signal readout meter (10–14 cells) replacing generic smooth progress bars.
-public struct SavilleSignalReadout: View {
-    let fraction: Double
-    let segments: Int
-    let activeColor: Color
-    let showCenterTick: Bool
-    let cellHeight: CGFloat
+// MARK: - Map Glyphs
 
-    public init(
-        fraction: Double,
-        segments: Int = 10,
-        activeColor: Color = AppTheme.inkPrimary,
-        showCenterTick: Bool = false,
-        cellHeight: CGFloat = 6
-    ) {
-        self.fraction = min(max(fraction, 0.0), 1.0)
-        self.segments = max(segments, 4)
-        self.activeColor = activeColor
-        self.showCenterTick = showCenterTick
-        self.cellHeight = cellHeight
-    }
-
-    public var body: some View {
-        let filledCount = Int((fraction * Double(segments)).rounded())
-        let midIndex = segments / 2
-
-        HStack(spacing: 2) {
-            ForEach(0..<segments, id: \.self) { idx in
-                let isFilled = idx < filledCount
-                let isLeadingEdge = isFilled && idx == filledCount - 1
-                Rectangle()
-                    .fill(
-                        isLeadingEdge
-                            ? activeColor
-                            : (isFilled ? AppTheme.inkPrimary.opacity(0.86) : AppTheme.inactiveCell)
-                    )
-                    .frame(maxWidth: .infinity)
-                    .frame(height: cellHeight)
-                    .overlay(alignment: .leading) {
-                        if showCenterTick && idx == midIndex {
-                            Rectangle()
-                                .fill(AppTheme.crimson)
-                                .frame(width: 1.5, height: cellHeight + 4)
-                                .offset(x: -1.5)
-                        }
-                    }
-            }
-        }
-        .frame(height: showCenterTick ? cellHeight + 4 : cellHeight)
-    }
-}
-
-/// Hairline-framed segmented button with archival-white active state and right-edge mode signal tab.
-public struct SavilleSegmentButton: View {
-    let title: String
-    let isSelected: Bool
-    let accent: Color
-    let horizontalPadding: CGFloat
-    let verticalPadding: CGFloat
-    let namespace: Namespace.ID?
-    let namespaceId: String
-    let action: () -> Void
-
-    @State private var isHovered: Bool = false
-
-    public init(
-        _ title: String,
-        isSelected: Bool,
-        accent: Color,
-        horizontalPadding: CGFloat = 11,
-        verticalPadding: CGFloat = 6,
-        namespace: Namespace.ID? = nil,
-        namespaceId: String = "saville-seg-active",
-        action: @escaping () -> Void
-    ) {
-        self.title = title
-        self.isSelected = isSelected
-        self.accent = accent
-        self.horizontalPadding = horizontalPadding
-        self.verticalPadding = verticalPadding
-        self.namespace = namespace
-        self.namespaceId = namespaceId
-        self.action = action
-    }
-
-    public var body: some View {
-        Button {
-            withAnimation(.spring(duration: 0.22, bounce: 0.0)) {
-                action()
-            }
-        } label: {
-            Text(title)
-                .font(.system(size: 11, weight: isSelected ? .bold : .semibold))
-                .tracking(0.3)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
-                .foregroundStyle(isSelected ? AppTheme.canvas : (isHovered ? AppTheme.inkPrimary : AppTheme.inkSecondary))
-                .padding(.leading, horizontalPadding)
-                .padding(.trailing, horizontalPadding + (isSelected ? 4 : 0))
-                .padding(.vertical, verticalPadding)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    ZStack(alignment: .trailing) {
-                        (isHovered && !isSelected ? AppTheme.surface : AppTheme.panel)
-                        if isSelected {
-                            if let ns = namespace {
-                                HStack(spacing: 0) {
-                                    AppTheme.inkPrimary
-                                    accent.frame(width: 4)
-                                }
-                                .matchedGeometryEffect(id: namespaceId, in: ns)
-                            } else {
-                                HStack(spacing: 0) {
-                                    AppTheme.inkPrimary
-                                    accent.frame(width: 4)
-                                }
-                            }
-                        }
-                    }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) {
-                isHovered = hovering
-            }
-        }
-        .animation(.spring(duration: 0.22, bounce: 0.0), value: isSelected)
-    }
-}
-
-// MARK: - Geometric Shapes (Clean 0pt Architectural + Hex Medallion)
-
-public struct HextechChamferShape: InsettableShape {
-    public var cut: CGFloat
-    public var insetAmount: CGFloat = 0
-
-    public init(cut: CGFloat = 0) {
-        self.cut = cut
-    }
-
-    public func inset(by amount: CGFloat) -> some InsettableShape {
-        var copy = self
-        copy.insetAmount += amount
-        return copy
-    }
-
-    public func path(in rect: CGRect) -> Path {
-        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
-        guard r.width > 0, r.height > 0 else { return Path() }
-        return Path(r)
-    }
-}
-
-public struct HextechHexagonShape: InsettableShape {
-    public var insetAmount: CGFloat = 0
-
-    public init() {}
-
-    public func inset(by amount: CGFloat) -> some InsettableShape {
-        var copy = self
-        copy.insetAmount += amount
-        return copy
-    }
-
-    public func path(in rect: CGRect) -> Path {
-        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
-        guard r.width > 0, r.height > 0 else { return Path() }
-        let cx = r.midX
-        let rx = r.width * 0.48
-        let ry = r.height * 0.50
-        let yOff = ry * 0.50
-        var p = Path()
-        p.move(to: CGPoint(x: cx, y: r.midY - ry))
-        p.addLine(to: CGPoint(x: cx + rx, y: r.midY - yOff))
-        p.addLine(to: CGPoint(x: cx + rx, y: r.midY + yOff))
-        p.addLine(to: CGPoint(x: cx, y: r.midY + ry))
-        p.addLine(to: CGPoint(x: cx - rx, y: r.midY + yOff))
-        p.addLine(to: CGPoint(x: cx - rx, y: r.midY - yOff))
-        p.closeSubpath()
-        return p
-    }
-}
-
-public struct HextechDiamondShape: Shape {
-    public init() {}
-
-    public func path(in rect: CGRect) -> Path {
-        var p = Path()
-        p.move(to: CGPoint(x: rect.midX, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
-        p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.midY))
-        p.closeSubpath()
-        return p
-    }
-}
-
-// MARK: - Crisp 1px Archival Hairline Panel Modifiers
-
-public struct EditorialPanelModifier: ViewModifier {
-    let background: Color
-    let border: Color
+/// Each mode drawn as its own minimap: one lane, three lanes and a river, or four fighting rings.
+public struct MapGlyph: View {
+    let mode: AppGameMode
     let lineWidth: CGFloat
 
-    public init(background: Color, border: Color, lineWidth: CGFloat) {
-        self.background = background
-        self.border = border
+    public init(_ mode: AppGameMode, lineWidth: CGFloat = 1.4) {
+        self.mode = mode
         self.lineWidth = lineWidth
     }
 
-    public func body(content: Content) -> some View {
-        content
-            .background(background)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(border, lineWidth: lineWidth)
-            )
-    }
-}
-
-public extension View {
-    func editorialPanel(
-        background: Color = AppTheme.panel,
-        border: Color = AppTheme.hairline,
-        lineWidth: CGFloat = 1,
-        cut: CGFloat = 0
-    ) -> some View {
-        modifier(EditorialPanelModifier(background: background, border: border, lineWidth: lineWidth))
-    }
-
-    func hextechFrame(cut: CGFloat = 0) -> some View {
-        self
-            .background(AppTheme.panel)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(AppTheme.hairlineStrong, lineWidth: 1)
-            )
-    }
-}
-
-// MARK: - Catalog Buttons (Hairline Frame + Right-Edge Color-Block Signal Tab)
-
-public struct EditorialPrimaryButtonStyle: ButtonStyle {
-    let accentOverride: Color?
-    let foreground: Color
-    @Environment(\.modeAccent) private var envAccent
-
-    public init(accent: Color? = nil, foreground: Color = AppTheme.inkPrimary) {
-        self.accentOverride = accent
-        self.foreground = foreground
-    }
-
-    public func makeBody(configuration: Configuration) -> some View {
-        let activeColor = accentOverride ?? envAccent
-        let labelColor = foreground == AppTheme.canvas ? AppTheme.inkPrimary : foreground
-        HStack(spacing: 0) {
-            configuration.label
-                .font(.system(size: 11.5, weight: .bold))
-                .tracking(0.2)
-                .foregroundStyle(labelColor)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 7)
-
-            Rectangle()
-                .fill(activeColor.opacity(configuration.isPressed ? 0.72 : 1.0))
-                .frame(width: configuration.isPressed ? 12 : 10)
+    public var body: some View {
+        Canvas { context, size in
+            Self.draw(mode, in: CGRect(origin: .zero, size: size).insetBy(dx: lineWidth, dy: lineWidth), context: context, lineWidth: lineWidth)
         }
-        .fixedSize(horizontal: true, vertical: true)
-        .background(configuration.isPressed ? AppTheme.surfaceHover : AppTheme.panel)
-        .overlay(
-            Rectangle()
-                .strokeBorder(AppTheme.inkPrimary.opacity(configuration.isPressed ? 0.95 : 0.75), lineWidth: 1)
-        )
-        .contentShape(Rectangle())
+        .accessibilityHidden(true)
+    }
+
+    nonisolated static func draw(_ mode: AppGameMode, in r: CGRect, context: GraphicsContext, lineWidth: CGFloat, ink: GraphicsContext.Shading = .foreground) {
+        let stroke = StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + r.width * x, y: r.minY + r.height * y) }
+        func dot(_ x: CGFloat, _ y: CGFloat, _ size: CGFloat) {
+            let d = r.width * size, c = point(x, y)
+            context.fill(Path(ellipseIn: CGRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d)), with: ink)
+        }
+        func ring(_ x: CGFloat, _ y: CGFloat, _ size: CGFloat) {
+            let d = r.width * size, c = point(x, y)
+            context.stroke(Path(ellipseIn: CGRect(x: c.x - d / 2, y: c.y - d / 2, width: d, height: d)), with: ink, style: stroke)
+        }
+        func line(_ points: [CGPoint]) {
+            var path = Path()
+            path.addLines(points)
+            context.stroke(path, with: ink, style: stroke)
+        }
+
+        switch mode {
+        case .aram:
+            // One lane, a base at each end and the tower between them.
+            ring(0.18, 0.82, 0.32)
+            ring(0.82, 0.18, 0.32)
+            line([point(0.31, 0.69), point(0.42, 0.58)])
+            line([point(0.58, 0.42), point(0.69, 0.31)])
+            dot(0.5, 0.5, 0.14)
+        case .summonersRift:
+            // Top, mid and bot, crossed by the river.
+            line([point(0.10, 0.90), point(0.10, 0.10), point(0.90, 0.10)])
+            line([point(0.10, 0.90), point(0.90, 0.90), point(0.90, 0.10)])
+            line([point(0.10, 0.90), point(0.90, 0.10)])
+            var river = Path()
+            river.move(to: point(0.24, 0.24))
+            river.addLine(to: point(0.76, 0.76))
+            context.stroke(river, with: ink, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, dash: [lineWidth, lineWidth * 2.2]))
+            dot(0.10, 0.90, 0.22)
+            dot(0.90, 0.10, 0.22)
+        case .arena:
+            for (x, y) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] { ring(x, y, 0.40) }
+            dot(0.5, 0.5, 0.16)
+        }
     }
 }
 
-public struct EditorialOutlineButtonStyle: ButtonStyle {
-    let border: Color
-    let foreground: Color
+// MARK: - Bounded NSCache + In-Flight Dedup Actor + Disk Cache Remote Image Loader
 
-    public init(border: Color = AppTheme.hairlineStrong, foreground: Color = AppTheme.inkPrimary) {
-        self.border = border
-        self.foreground = foreground
+private actor RemoteImagePipeline {
+    static let shared = RemoteImagePipeline()
+
+    nonisolated let diskDirectory: URL
+    private let session: URLSession
+    private var inFlight: [URL: Task<NSImage?, Never>] = [:]
+    private var writeCountSinceTrim: Int = 0
+    private let maxDiskBytes: Int64 = 250 * 1024 * 1024
+    private let targetTrimBytes: Int64 = 180 * 1024 * 1024
+
+    init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = caches.appendingPathComponent("PrismaticImageCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.diskDirectory = dir
+
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 8
+        self.session = URLSession(configuration: config)
     }
 
-    public func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6.5)
-            .background(configuration.isPressed ? AppTheme.surfaceHover : AppTheme.panel)
-            .overlay(Rectangle().strokeBorder(border, lineWidth: 1))
-            .contentShape(Rectangle())
+    nonisolated func diskFileURL(for url: URL) -> URL {
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let ext = url.pathExtension.lowercased()
+        let safeExt: String
+        switch ext {
+        case "png", "jpg", "jpeg", "webp", "gif":
+            safeExt = ext
+        default:
+            safeExt = "img"
+        }
+        return diskDirectory.appendingPathComponent("\(hex).\(safeExt)", isDirectory: false)
+    }
+
+    func loadImage(from url: URL) async -> NSImage? {
+        if let mem = RemoteImageMemoryCache.shared.image(for: url) {
+            return mem
+        }
+
+        if let existing = inFlight[url] {
+            return await existing.value
+        }
+
+        let dir = diskDirectory
+        let fileURL = diskFileURL(for: url)
+        let session = self.session
+
+        let task = Task<NSImage?, Never> {
+            // 1. Check disk cache off the main actor
+            if let data = try? Data(contentsOf: fileURL),
+               !data.isEmpty,
+               let diskImage = NSImage(data: data) {
+                RemoteImageMemoryCache.shared.store(diskImage, for: url)
+                return diskImage
+            }
+
+            // 2. Network fetch (deduplicated per URL across all scrolling rows)
+            do {
+                let (data, response) = try await session.data(from: url)
+                guard !Task.isCancelled,
+                      let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode),
+                      !data.isEmpty,
+                      let netImage = NSImage(data: data) else {
+                    return nil
+                }
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? data.write(to: fileURL, options: .atomic)
+                RemoteImageMemoryCache.shared.store(netImage, for: url)
+                return netImage
+            } catch {
+                return nil
+            }
+        }
+
+        inFlight[url] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: url)
+
+        if result != nil {
+            writeCountSinceTrim += 1
+            if writeCountSinceTrim >= 80 {
+                writeCountSinceTrim = 0
+                trimDiskCacheIfNeeded()
+            }
+        }
+        return result
+    }
+
+    func cacheStats() -> (fileCount: Int, byteCount: Int64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+        var count = 0
+        var total: Int64 = 0
+        for fileURL in urls {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            count += 1
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return (count, total)
+    }
+
+    func clearDiskCache() {
+        for (_, task) in inFlight {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: diskDirectory, includingPropertiesForKeys: nil) {
+            for file in files {
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+
+    private func trimDiskCacheIfNeeded() {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: diskDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: Int64, modified: Date)] = []
+        var totalBytes: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let sz = Int64(vals.fileSize ?? 0)
+            totalBytes += sz
+            entries.append((url, sz, vals.contentModificationDate ?? .distantPast))
+        }
+
+        guard totalBytes > maxDiskBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            if totalBytes <= targetTrimBytes { break }
+            try? fm.removeItem(at: entry.url)
+            totalBytes -= entry.size
+        }
     }
 }
-
-// MARK: - In-Memory NSCache Remote Image Loader (Eliminates Tab-Switch & Scroll Flicker)
 
 public final class RemoteImageMemoryCache: @unchecked Sendable {
     public static let shared = RemoteImageMemoryCache()
     private let cache = NSCache<NSURL, NSImage>()
 
     private init() {
-        cache.countLimit = 600
-        cache.totalCostLimit = 80 * 1024 * 1024 // 80 MB decoded portraits & icons
+        cache.countLimit = 800
+        cache.totalCostLimit = 120 * 1024 * 1024 // 120 MB decoded portraits, splashes & icons
+    }
+
+    public func diskFileURL(for url: URL) -> URL {
+        RemoteImagePipeline.shared.diskFileURL(for: url)
     }
 
     public func image(for url: URL) -> NSImage? {
@@ -558,434 +554,97 @@ public final class RemoteImageMemoryCache: @unchecked Sendable {
     }
 
     public func store(_ image: NSImage, for url: URL) {
-        let cost = Int(image.size.width * image.size.height * 4)
-        cache.setObject(image, forKey: url as NSURL, cost: max(cost, 1))
+        let rep = image.representations.first
+        let pxW = (rep?.pixelsWide ?? 0) > 0 ? (rep?.pixelsWide ?? 0) : Int(image.size.width)
+        let pxH = (rep?.pixelsHigh ?? 0) > 0 ? (rep?.pixelsHigh ?? 0) : Int(image.size.height)
+        let cost = max(pxW * pxH * 4, 1)
+        cache.setObject(image, forKey: url as NSURL, cost: cost)
+    }
+
+    public func loadImage(from url: URL) async -> NSImage? {
+        if let mem = image(for: url) { return mem }
+        return await RemoteImagePipeline.shared.loadImage(from: url)
+    }
+
+    public func cacheStats() async -> (fileCount: Int, byteCount: Int64) {
+        await RemoteImagePipeline.shared.cacheStats()
+    }
+
+    public func clearCache() async {
+        cache.removeAllObjects()
+        await RemoteImagePipeline.shared.clearDiskCache()
+    }
+
+    public static func formattedByteCount(_ bytes: Int64) -> String {
+        bytes.formatted(.byteCount(style: .file).locale(InterfaceLocale.current))
     }
 }
 
 public struct CachedRemoteImage<Placeholder: View>: View {
+    private struct LoadedEntry {
+        let url: URL
+        let image: NSImage
+    }
+
     let url: URL?
+    let contentMode: ContentMode
     let placeholder: () -> Placeholder
-    @State private var loadedImage: NSImage? = nil
+    @State private var loadedEntry: LoadedEntry? = nil
 
     public init(url: URL?, @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.url = url
+        self.contentMode = .fill
         self.placeholder = placeholder
         if let url, let cached = RemoteImageMemoryCache.shared.image(for: url) {
-            _loadedImage = State(initialValue: cached)
+            _loadedEntry = State(initialValue: LoadedEntry(url: url, image: cached))
         }
+    }
+
+    public init(url: URL?, contentMode: ContentMode, @ViewBuilder placeholder: @escaping () -> Placeholder) {
+        self.url = url
+        self.contentMode = contentMode
+        self.placeholder = placeholder
+        if let url, let cached = RemoteImageMemoryCache.shared.image(for: url) {
+            _loadedEntry = State(initialValue: LoadedEntry(url: url, image: cached))
+        }
+    }
+
+    private var resolvedImage: NSImage? {
+        guard let url else { return nil }
+        if let mem = RemoteImageMemoryCache.shared.image(for: url) {
+            return mem
+        }
+        if let loadedEntry, loadedEntry.url == url {
+            return loadedEntry.image
+        }
+        ArtLedger.current?.note(url)
+        return nil
     }
 
     public var body: some View {
         Group {
-            if let img = loadedImage {
+            if let img = resolvedImage {
                 Image(nsImage: img)
                     .resizable()
-                    .scaledToFill()
+                    .aspectRatio(contentMode: contentMode)
             } else {
                 placeholder()
             }
         }
         .task(id: url) {
             guard let url else {
-                loadedImage = nil
+                loadedEntry = nil
                 return
             }
             if let cached = RemoteImageMemoryCache.shared.image(for: url) {
-                if loadedImage !== cached { loadedImage = cached }
+                if loadedEntry?.url != url || loadedEntry?.image !== cached {
+                    loadedEntry = LoadedEntry(url: url, image: cached)
+                }
                 return
             }
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                guard !Task.isCancelled,
-                      (response as? HTTPURLResponse)?.statusCode == 200,
-                      let img = NSImage(data: data) else { return }
-                RemoteImageMemoryCache.shared.store(img, for: url)
-                loadedImage = img
-            } catch {
-                // Keep placeholder quietly
+            if let img = await RemoteImageMemoryCache.shared.loadImage(from: url), !Task.isCancelled {
+                loadedEntry = LoadedEntry(url: url, image: img)
             }
-        }
-    }
-}
-
-// MARK: - Sharp Archival Champion Portrait
-
-public struct ChampionAvatarView: View {
-    let champion: ChampionSummary?
-    let size: CGFloat
-    let borderColor: Color?
-    let monochrome: Bool
-
-    public init(
-        champion: ChampionSummary?,
-        size: CGFloat = 44,
-        borderColor: Color? = nil,
-        monochrome: Bool = false
-    ) {
-        self.champion = champion
-        self.size = size
-        self.borderColor = borderColor
-        self.monochrome = monochrome
-    }
-
-    public var body: some View {
-        CachedRemoteImage(url: champion?.iconURL) {
-            placeholder
-        }
-        .frame(width: size, height: size)
-        .clipped()
-        .saturation(monochrome ? 0.18 : 0.92)
-        .opacity(monochrome ? 0.65 : 1.0)
-        .overlay(
-            Rectangle()
-                .strokeBorder(borderColor ?? AppTheme.hairlineStrong, lineWidth: borderColor != nil ? 1.5 : 1)
-        )
-    }
-
-    private var placeholder: some View {
-        ZStack {
-            AppTheme.surface
-            Text(String((champion?.name ?? "?").prefix(2)).uppercased())
-                .font(.system(size: max(size * 0.28, 10), weight: .bold, design: .monospaced))
-                .foregroundStyle(AppTheme.inkMuted)
-        }
-    }
-}
-
-// MARK: - Engraved Section Labels, Coded Tags & Metric Stubs
-
-public struct EditorialLabel: View {
-    let text: String
-    let color: Color?
-    @Environment(\.modeAccent) private var modeAccent
-
-    public init(_ text: String, color: Color? = nil) {
-        self.text = text
-        self.color = color
-    }
-
-    public var body: some View {
-        Text(AppTheme.cleanLabel(text).uppercased())
-            .font(.system(size: 11, weight: .bold))
-            .tracking(0.7)
-            .foregroundStyle(color ?? AppTheme.inkSecondary)
-    }
-}
-
-public struct EditorialTag: View {
-    let text: String
-    let color: Color
-    let filled: Bool
-
-    public init(_ text: String, color: Color = AppTheme.acidLime, filled: Bool = false) {
-        self.text = text
-        self.color = color
-        self.filled = filled
-    }
-
-    public var body: some View {
-        HStack(spacing: 5) {
-            if !filled {
-                Rectangle()
-                    .fill(color)
-                    .frame(width: 4, height: 9)
-            }
-            Text(AppTheme.cleanLabel(text).uppercased())
-                .font(.system(size: 11, weight: filled ? .bold : .semibold, design: .monospaced))
-                .tracking(0.4)
-                .monospacedDigit()
-                .foregroundStyle(filled ? AppTheme.canvas : AppTheme.inkPrimary)
-        }
-        .padding(.horizontal, filled ? 8 : 7)
-        .padding(.vertical, 3.5)
-        .background(filled ? color : AppTheme.panel)
-        .overlay(
-            Rectangle()
-                .strokeBorder(filled ? Color.clear : AppTheme.hairlineStrong, lineWidth: 1)
-        )
-    }
-}
-
-public struct EditorialMetricPill: View {
-    let label: String
-    let value: String
-    let valueColor: Color
-
-    public init(label: String, value: String, valueColor: Color = AppTheme.acidLime) {
-        self.label = label
-        self.value = value
-        self.valueColor = valueColor
-    }
-
-    public var body: some View {
-        HStack(spacing: 7) {
-            Text(AppTheme.cleanLabel(label).uppercased())
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(0.3)
-                .foregroundStyle(AppTheme.inkMuted)
-            Rectangle()
-                .fill(AppTheme.hairlineStrong)
-                .frame(width: 1, height: 11)
-            Text(value)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(valueColor)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4.5)
-        .background(AppTheme.panel)
-        .overlay(
-            Rectangle()
-                .strokeBorder(AppTheme.hairline, lineWidth: 1)
-        )
-    }
-}
-
-public struct BalancePillView: View {
-    let pill: AramBalanceModifier.Pill
-    let compact: Bool
-
-    public init(pill: AramBalanceModifier.Pill, compact: Bool = false) {
-        self.pill = pill
-        self.compact = compact
-    }
-
-    public var body: some View {
-        let color = pill.isBuff ? AppTheme.buffColor : AppTheme.nerfColor
-        HStack(spacing: 4) {
-            Rectangle()
-                .fill(color)
-                .frame(width: 3, height: compact ? 8 : 10)
-            if !compact {
-                Text(pill.label.uppercased())
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(AppTheme.inkSecondary)
-            }
-            Text(pill.valueText)
-                .font(.system(size: compact ? 10 : 11, weight: .bold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(color)
-        }
-        .padding(.horizontal, compact ? 5.5 : 8)
-        .padding(.vertical, compact ? 2.5 : 3.5)
-        .background(AppTheme.panel)
-        .overlay(
-            Rectangle()
-                .strokeBorder(color.opacity(0.45), lineWidth: 1)
-        )
-    }
-}
-
-// MARK: - Archival Sleeve Hero Banner, Segmented Balance Meter & Augment Medallion
-
-public struct HextechSplashHeroBanner<TrailingContent: View>: View {
-    let champion: ChampionSummary?
-    let title: String
-    let badges: [(text: String, color: Color)]
-    let subtitle: String?
-    let height: CGFloat
-    @ViewBuilder let trailing: () -> TrailingContent
-    @Environment(\.modeAccent) private var modeAccent
-
-    public init(
-        champion: ChampionSummary?,
-        title: String,
-        badges: [(text: String, color: Color)] = [],
-        subtitle: String? = nil,
-        height: CGFloat = 148,
-        @ViewBuilder trailing: @escaping () -> TrailingContent
-    ) {
-        self.champion = champion
-        self.title = title
-        self.badges = badges
-        self.subtitle = subtitle
-        self.height = height
-        self.trailing = trailing
-    }
-
-    public var body: some View {
-        ZStack(alignment: .leading) {
-            AppTheme.panel
-
-            if let splashURL = champion?.splashURL {
-                GeometryReader { geo in
-                    HStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                        CachedRemoteImage(url: splashURL) {
-                            Color.clear
-                        }
-                        .frame(width: max(geo.size.width * 0.56, 320), height: geo.size.height, alignment: .top)
-                        .clipped()
-                        .saturation(0.65)
-                        .contrast(1.06)
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: .black.opacity(0.32), location: 0.30),
-                                    .init(color: .black.opacity(0.72), location: 0.68),
-                                    .init(color: .black.opacity(0.50), location: 1.0)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                    }
-                }
-            }
-
-            LinearGradient(
-                stops: [
-                    .init(color: AppTheme.canvas.opacity(0.45), location: 0.0),
-                    .init(color: Color.clear, location: 0.36),
-                    .init(color: AppTheme.canvas.opacity(0.92), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            HStack(alignment: .center, spacing: 18) {
-                ChampionAvatarView(champion: champion, size: 68, borderColor: AppTheme.inkPrimary.opacity(0.75))
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(modeAccent)
-                            .frame(height: 2.5)
-                    }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Text(title)
-                            .font(.system(size: 25, weight: .semibold))
-                            .tracking(-0.4)
-                            .foregroundStyle(AppTheme.inkPrimary)
-
-                        SavilleSpectrumStrip(
-                            colors: [modeAccent, AppTheme.inkPrimary, AppTheme.cyan, AppTheme.crimson],
-                            isDecoded: true,
-                            blockWidth: 10,
-                            blockHeight: 5,
-                            spacing: 2.5
-                        )
-                    }
-
-                    if !badges.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(Array(badges.enumerated()), id: \.offset) { _, badge in
-                                EditorialTag(badge.text, color: badge.color)
-                            }
-                        }
-                    }
-
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(AppTheme.inkSecondary)
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer(minLength: 12)
-
-                trailing()
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
-        }
-        .frame(height: height)
-        .clipped()
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(AppTheme.hairlineStrong).frame(height: 1)
-        }
-    }
-}
-
-public struct HextechBalanceMeter: View {
-    public let fraction: Double
-    @Environment(\.modeAccent) private var modeAccent
-
-    public init(fraction: Double) {
-        self.fraction = min(max(fraction, 0.08), 0.92)
-    }
-
-    public var body: some View {
-        SavilleSignalReadout(
-            fraction: fraction,
-            segments: 14,
-            activeColor: modeAccent,
-            showCenterTick: true,
-            cellHeight: 7
-        )
-    }
-}
-
-public struct HextechAugmentMedallion: View {
-    public let name: String
-    public let subtitle: String
-    public let iconURL: URL?
-    public let rarity: AugmentRarity
-    public let isSelected: Bool
-    public let size: CGFloat
-    @Environment(\.modeAccent) private var modeAccent
-
-    public init(
-        name: String,
-        subtitle: String,
-        iconURL: URL?,
-        rarity: AugmentRarity = .prismatic,
-        isSelected: Bool = false,
-        size: CGFloat = 80
-    ) {
-        self.name = name
-        self.subtitle = subtitle
-        self.iconURL = iconURL
-        self.rarity = rarity
-        self.isSelected = isSelected
-        self.size = size
-    }
-
-    public var body: some View {
-        let rColor = AppTheme.color(for: rarity)
-        VStack(spacing: 8) {
-            ZStack {
-                AppTheme.panel
-                if let iconURL {
-                    CachedRemoteImage(url: iconURL) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: size * 0.24, weight: .semibold))
-                            .foregroundStyle(rColor)
-                    }
-                    .padding(10)
-                } else {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: size * 0.24, weight: .semibold))
-                        .foregroundStyle(rColor)
-                }
-            }
-            .frame(width: size, height: size)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(isSelected ? modeAccent : rColor)
-                    .frame(height: 2.5)
-            }
-            .overlay(
-                Rectangle()
-                    .strokeBorder(isSelected ? AppTheme.inkPrimary : AppTheme.hairlineStrong, lineWidth: isSelected ? 1.5 : 1)
-            )
-
-            VStack(spacing: 2) {
-                Text(name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(AppTheme.inkPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-
-                Text(subtitle)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(rColor)
-            }
-            .frame(maxWidth: size + 36)
         }
     }
 }
@@ -1002,7 +661,7 @@ public struct PlayerNameActionMenu: View {
     public init(
         _ displayName: String,
         riotId: String? = nil,
-        font: Font = .system(size: 13, weight: .bold),
+        font: Font = AppTheme.font(14, .semibold),
         color: Color = AppTheme.inkPrimary
     ) {
         self.displayName = displayName

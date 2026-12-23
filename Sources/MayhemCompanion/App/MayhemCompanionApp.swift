@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.titleVisibility = .hidden
         window.styleMask.insert(.fullSizeContentView)
         window.isMovableByWindowBackground = true
-        window.backgroundColor = NSColor(red: 0.047, green: 0.047, blue: 0.055, alpha: 1.0)
+        window.backgroundColor = NSColor(hex: ThemeState.shared.palette.groundHex)
     }
 
     @MainActor
@@ -42,8 +42,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Applies seamless hidden-titlebar styling as soon as the SwiftUI window attaches.
+/// Applies seamless hidden-titlebar styling as soon as the SwiftUI window attaches, and again when the skin or the map changes its colour.
 struct WindowConfigurator: NSViewRepresentable {
+    var ground = ThemeState.shared.palette.groundHex
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
@@ -64,6 +66,21 @@ struct WindowConfigurator: NSViewRepresentable {
 }
 
 @main
+enum Launch {
+    static func main() {
+        InterfaceLocale.apply()
+        SkinMasks.prepare()
+        MayhemCompanionApp.main()
+    }
+}
+
+/// The interface is English on every Mac. Its numbers and dates follow, so that "1.336 games" never stands next to "68.5%".
+enum InterfaceLocale {
+    static let current = Locale(identifier: "en_GB")
+    /// Has to run before anything formats its first number.
+    static func apply() { UserDefaults.standard.set(current.identifier, forKey: "AppleLocale") }
+}
+
 public struct MayhemCompanionApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var appState = AppState()
@@ -74,10 +91,14 @@ public struct MayhemCompanionApp: App {
         WindowGroup("Prismatic", id: "main") {
             MainShellView()
                 .environment(appState)
+                .environment(\.locale, InterfaceLocale.current)
                 .background(WindowConfigurator())
                 .frame(minWidth: 740, idealWidth: 1080, minHeight: 520, idealHeight: 720)
                 .task {
                     appState.start()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    appState.archiveStore.flushPendingSaveSync()
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -85,6 +106,7 @@ public struct MayhemCompanionApp: App {
         MenuBarExtra {
             MenuBarStatusView()
                 .environment(appState)
+                .environment(\.locale, InterfaceLocale.current)
         } label: {
             Image(systemName: appState.isConnected ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
                 .renderingMode(.template)

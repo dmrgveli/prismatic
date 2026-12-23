@@ -3,6 +3,16 @@ import Foundation
 public struct LCUService: Sendable {
     public let client: LCUClient
 
+    private static let sharedDecoder = JSONDecoder()
+    private static let sgpURLRegex = try? NSRegularExpression(pattern: #"https://[a-zA-Z0-9\-\.]+\.sgp\.pvp\.net"#)
+    private static let liveClientSession: URLSession = {
+        let delegate = LocalhostTrustDelegate()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2.5
+        config.timeoutIntervalForResource = 4.0
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }()
+
     public init(client: LCUClient) {
         self.client = client
     }
@@ -88,14 +98,8 @@ public struct LCUService: Sendable {
     /// Official Riot local Live Client Data API (`127.0.0.1:2999`, zero memory access).
     public func getLiveClientAllGameData() async -> Data? {
         guard let url = URL(string: "https://127.0.0.1:2999/liveclientdata/allgamedata") else { return nil }
-        let delegate = LocalhostTrustDelegate()
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 2.5
-        config.timeoutIntervalForResource = 4.0
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
         do {
-            let (data, response) = try await session.data(from: url)
+            let (data, response) = try await Self.liveClientSession.data(from: url)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty {
                 return data
             }
@@ -123,6 +127,11 @@ public struct LCUService: Sendable {
         try await client.postEmpty("/lol-matchmaking/v1/ready-check/decline")
     }
 
+    /// Restarts the League Client UX process without logging out or leaving your party.
+    public func restartClientUX() async throws {
+        try await client.postEmpty("/riotclient/kill-and-restart-ux")
+    }
+
     public func getHonorBallot() async throws -> HonorBallot {
         if let v2: HonorBallot = try? await client.get("/lol-honor-v2/v1/ballot"),
            !v2.allEligible.isEmpty {
@@ -148,7 +157,7 @@ public struct LCUService: Sendable {
     /// Returns dictionary of challengeId -> LCUChallenge for all challenges of local player.
     public func getLocalPlayerChallenges() async throws -> [LCUChallenge] {
         let data = try await client.requestData(path: "/lol-challenges/v1/challenges/local-player")
-        let dict = try JSONDecoder().decode([String: LCUChallenge].self, from: data)
+        let dict = try Self.sharedDecoder.decode([String: LCUChallenge].self, from: data)
         return dict.values.sorted { lhs, rhs in
             if lhs.normalizedCategory != rhs.normalizedCategory {
                 return lhs.normalizedCategory < rhs.normalizedCategory
@@ -291,8 +300,7 @@ public struct LCUService: Sendable {
               let text = String(data: data, encoding: .utf8) else {
             return []
         }
-        let pattern = #"https://[a-zA-Z0-9\-\.]+\.sgp\.pvp\.net"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = Self.sgpURLRegex else { return [] }
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
         var seen: Set<String> = []
         var urls: [String] = []

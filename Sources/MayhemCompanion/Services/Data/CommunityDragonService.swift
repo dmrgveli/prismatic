@@ -4,9 +4,35 @@ public struct StaticDataBundle: Sendable {
     public let championsById: [Int: ChampionSummary]
     public let championsByNameLower: [String: ChampionSummary]
     public let aramBalancesByNameLower: [String: AramBalanceModifier]
+    public let aramBalanceById: [Int: AramBalanceModifier]
     public let augmentsById: [Int: MayhemAugment]
     public let titleCatalog: [ChallengeTitleCatalogEntry]
     public let lastUpdated: Date
+
+    public init(
+        championsById: [Int: ChampionSummary],
+        championsByNameLower: [String: ChampionSummary],
+        aramBalancesByNameLower: [String: AramBalanceModifier],
+        augmentsById: [Int: MayhemAugment],
+        titleCatalog: [ChallengeTitleCatalogEntry],
+        lastUpdated: Date
+    ) {
+        self.championsById = championsById
+        self.championsByNameLower = championsByNameLower
+        self.aramBalancesByNameLower = aramBalancesByNameLower
+        var byId: [Int: AramBalanceModifier] = [:]
+        byId.reserveCapacity(championsById.count)
+        for (cid, champ) in championsById {
+            if let mod = aramBalancesByNameLower[champ.name.lowercased()]
+                ?? aramBalancesByNameLower[champ.alias.lowercased()] {
+                byId[cid] = mod
+            }
+        }
+        self.aramBalanceById = byId
+        self.augmentsById = augmentsById
+        self.titleCatalog = titleCatalog
+        self.lastUpdated = lastUpdated
+    }
 
     public static let empty = StaticDataBundle(
         championsById: [:],
@@ -29,15 +55,27 @@ public struct StaticDataBundle: Sendable {
                 let order: [AugmentRarity] = [.prismatic, .gold, .silver]
                 return (order.firstIndex(of: lhs.rarity) ?? 9) < (order.firstIndex(of: rhs.rarity) ?? 9)
             }
-            return lhs.name < rhs.name
+            return (lhs.name, lhs.id) < (rhs.name, rhs.id)
         }
+    }
+
+    /// Mayhem counts its augments from 1001, the Arena from 1. Most exist in both with other numbers.
+    public var mayhemAugmentsSorted: [MayhemAugment] {
+        let own = namedArenaAugmentsSorted.filter { $0.id > 1000 }
+        return own.isEmpty ? namedArenaAugmentsSorted : own
+    }
+
+    /// Augments that came to both modes at once are filed under Mayhem only. The Arena gets those that somebody had there.
+    public func arenaAugmentsSorted(seen: Set<Int>) -> [MayhemAugment] {
+        let own = namedArenaAugmentsSorted.filter { $0.id < 1000 || seen.contains($0.id) }
+        return own.isEmpty ? namedArenaAugmentsSorted : own
     }
 
     /// Cleanly filtered Arena augments: excludes Riot internal/placeholder dev rows with missing localized names.
     public var namedArenaAugmentsSorted: [MayhemAugment] {
         allAugmentsSorted.filter { aug in
             let n = aug.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !n.isEmpty else { return false }
+            guard n.contains(where: \.isLetter) else { return false }
             guard !n.hasPrefix("Augment #"), !n.contains("(#") else { return false }
             guard !n.lowercased().contains("genericabilityaugment") else { return false }
             guard !n.lowercased().hasPrefix("cherry_"), !n.lowercased().hasPrefix("kiwi_") else { return false }
@@ -46,6 +84,9 @@ public struct StaticDataBundle: Sendable {
     }
 
     public func balance(for championId: Int) -> AramBalanceModifier? {
+        if let cached = aramBalanceById[championId] {
+            return cached
+        }
         guard let champ = championsById[championId] else { return nil }
         return aramBalancesByNameLower[champ.name.lowercased()]
             ?? aramBalancesByNameLower[champ.alias.lowercased()]
@@ -53,6 +94,26 @@ public struct StaticDataBundle: Sendable {
 }
 
 public actor CommunityDragonService {
+    private static let wikiDescRegex = try? NSRegularExpression(
+        pattern: #"\["([^"]+)"\]\s*=\s*\{[^}]*?\["description"\]\s*=\s*"((?:\\.|[^"\\])*)"#,
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let wikiTemplateRegex = try? NSRegularExpression(pattern: #"\{\{([^{}|]+)\|([^{}]+)\}\}"#)
+    private static let wikiLinkLabelRegex = try? NSRegularExpression(pattern: #"\[\[[^\]]*\|([^\]]+)\]\]"#)
+    private static let wikiLinkPlainRegex = try? NSRegularExpression(pattern: #"\[\[([^\]]+)\]\]"#)
+    private static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let templateVarRegex = try? NSRegularExpression(pattern: #"@[^@]+@"#)
+    private static let multiSpaceRegex = try? NSRegularExpression(pattern: #"\s+"#)
+    private static let valueGaps: [(String, String)] = [
+        (#"\bYour • "#, "Your chosen Ability "),
+        (#"\b([Ff]or|[Aa]fter|[Ee]very|[Oo]ver|[Ww]ithin) • (second|minute|round)s?\b"#, "$1 a few $2s"),
+        (#"\b(equal to|for|by) [-+]?•%? of\b"#, "$1 part of"),
+        (#"\s+(?:by|to|for|for an? \w+) [-+]?•%?(?: max [Hh]ealth)?(?=\s*[.,;]|\s+over\b|$)"#, ""),
+        (#"[-+]?•%?\s*"#, "")
+    ]
+    private static let sharedDecoder = JSONDecoder()
+    private static let sharedEncoder = JSONEncoder()
+
     private let session: URLSession
     private let cacheDirectory: URL
 
@@ -70,6 +131,7 @@ public actor CommunityDragonService {
     private let challengesCatalogURL = URL(string: "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/challenges.json")!
     private let wikiAramBalanceURL = URL(string: "https://wiki.leagueoflegends.com/en-us/api.php?action=query&prop=revisions&titles=Module:ChampionData/data&rvslots=main&rvprop=content&format=json")!
     private var skinsCache: [Int: [ChampionSkinInfo]] = [:]
+    private var abilityIconCache: [Int: [URL]] = [:]
 
     public init() {
         let config = URLSessionConfiguration.default
@@ -85,11 +147,16 @@ public actor CommunityDragonService {
     }
 
     public func loadCachedOrFetch(forceRefresh: Bool = false) async -> StaticDataBundle {
-        let rawChampions = await fetchChampions(forceRefresh: forceRefresh)
+        async let championsTask = fetchChampions(forceRefresh: forceRefresh)
+        async let augmentsTask = fetchAugments(forceRefresh: forceRefresh)
+        async let balancesTask = fetchAramBalances(forceRefresh: forceRefresh)
+        async let titlesTask = fetchChallengeTitleCatalog(forceRefresh: forceRefresh)
+
+        let rawChampions = await championsTask
         let champions = Self.filterPlayableChampions(rawChampions)
-        let augments = await fetchAugments(forceRefresh: forceRefresh)
-        let balances = await fetchAramBalances(forceRefresh: forceRefresh)
-        let titleCatalog = await fetchChallengeTitleCatalog(forceRefresh: forceRefresh)
+        let augments = await augmentsTask
+        let balances = await balancesTask
+        let titleCatalog = await titlesTask
 
         var byId: [Int: ChampionSummary] = [:]
         var byName: [String: ChampionSummary] = [:]
@@ -168,7 +235,14 @@ public actor CommunityDragonService {
     // MARK: - Augments (Merges cherry-augments.json + arena/en_us.json + kiwi-augments.json)
 
     private func fetchAugments(forceRefresh: Bool) async -> [MayhemAugment] {
-        let cacheFile = cacheDirectory.appendingPathComponent("augments_v6.json")
+        await loadAugments(forceRefresh: forceRefresh).map { augment in
+            let text = Self.cleanGameMarkup(augment.description)
+            return text == augment.description ? augment : MayhemAugment(id: augment.id, name: augment.name, description: text, rarity: augment.rarity, iconPath: augment.iconPath)
+        }
+    }
+
+    private func loadAugments(forceRefresh: Bool) async -> [MayhemAugment] {
+        let cacheFile = cacheDirectory.appendingPathComponent("augments_v7.json")
         if !forceRefresh, let cached = readCache(cacheFile, maxAge: 43200),
            let decoded = try? JSONDecoder().decode([MayhemAugment].self, from: cached),
            !decoded.isEmpty {
@@ -178,18 +252,32 @@ public actor CommunityDragonService {
         var mergedById: [Int: MayhemAugment] = [:]
         var descByNormalizedName: [String: String] = [:]
 
-        // 0) Fetch LoL Wiki Module:MayhemAugmentData/data (complete English descriptions with exact values for ARAM: Mayhem)
+        let kiwiURLs = [
+            URL(string: "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/kiwi-augments.json")!,
+            URL(string: "https://raw.communitydragon.org/latest/cdragon/kiwi/en_us.json")!
+        ]
+
         var wikiReq = URLRequest(url: wikiMayhemAugmentsURL)
         wikiReq.setValue("PrismaticCompanion/2.3 (macOS)", forHTTPHeaderField: "User-Agent")
-        if let (wikiData, _) = try? await session.data(for: wikiReq) {
+
+        async let wikiFetch = try? session.data(for: wikiReq)
+        async let arenaFetch = try? session.data(from: arenaAugmentsURL)
+        async let cherryFetch = try? session.data(from: cherryAugmentsURL)
+        async let kiwi0Fetch = try? session.data(from: kiwiURLs[0])
+        async let kiwi1Fetch = try? session.data(from: kiwiURLs[1])
+
+        let (wikiRes, arenaRes, cherryRes, kiwi0Res, kiwi1Res) = await (wikiFetch, arenaFetch, cherryFetch, kiwi0Fetch, kiwi1Fetch)
+
+        // 0) LoL Wiki Module:MayhemAugmentData/data (complete English descriptions with exact values for ARAM: Mayhem)
+        if let (wikiData, _) = wikiRes {
             let wikiDescs = Self.parseWikiMayhemAugmentDescriptions(wikiData)
             for (k, v) in wikiDescs {
                 descByNormalizedName[k] = v
             }
         }
 
-        // 1) Fetch cdragon/arena/en_us.json (rich localized English names + descriptions + dataValues)
-        if let (data, _) = try? await session.data(from: arenaAugmentsURL) {
+        // 1) cdragon/arena/en_us.json (rich localized English names + descriptions + dataValues)
+        if let (data, _) = arenaRes {
             for aug in Self.parseArenaAugmentsJSON(data) {
                 let norm = Self.normalizeAugmentLookupKey(aug.name)
                 let bestDesc = !aug.description.isEmpty ? aug.description : (descByNormalizedName[norm] ?? "")
@@ -202,7 +290,7 @@ public actor CommunityDragonService {
 
         // 2) Merge cherry-augments.json WITHOUT overwriting valid localized names with fallback "Augment #" strings,
         //    and cross-fill missing Mayhem/Arena descriptions by normalized augment name!
-        if let (data, _) = try? await session.data(from: cherryAugmentsURL) {
+        if let (data, _) = cherryRes {
             for aug in Self.parseCherryAugmentsJSON(data) {
                 let norm = Self.normalizeAugmentLookupKey(aug.name)
                 let fallbackDesc = descByNormalizedName[norm] ?? ""
@@ -221,12 +309,8 @@ public actor CommunityDragonService {
         }
 
         // 3) Also check kiwi-augments.json & cdragon/kiwi/en_us.json
-        let kiwiURLs = [
-            URL(string: "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/v1/kiwi-augments.json")!,
-            URL(string: "https://raw.communitydragon.org/latest/cdragon/kiwi/en_us.json")!
-        ]
-        for url in kiwiURLs {
-            if let (data, resp) = try? await session.data(from: url),
+        for res in [kiwi0Res, kiwi1Res] {
+            if let (data, resp) = res,
                let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                 let parsed = Self.parseAnyAugmentsJSON(data)
                 for aug in parsed {
@@ -358,8 +442,7 @@ public actor CommunityDragonService {
         guard !luaText.isEmpty else { return [:] }
 
         var results: [String: String] = [:]
-        let pattern = #"\["([^"]+)"\]\s*=\s*\{[^}]*?\["description"\]\s*=\s*"((?:\\.|[^"\\])*)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+        guard let regex = wikiDescRegex else {
             return [:]
         }
         let ns = luaText as NSString
@@ -384,7 +467,7 @@ public actor CommunityDragonService {
         s = s.replacingOccurrences(of: "'''", with: "")
         s = s.replacingOccurrences(of: "''", with: "")
         // Resolve nested simple templates iteratively (e.g. {{fd|1.5}} -> 1.5, {{as|20%|AD}} -> 20%, {{tip|shield}} -> shield)
-        let templateRegex = try? NSRegularExpression(pattern: #"\{\{([^{}|]+)\|([^{}]+)\}\}"#)
+        let templateRegex = wikiTemplateRegex
         for _ in 0..<4 {
             guard let regex = templateRegex else { break }
             let ns = s as NSString
@@ -404,6 +487,17 @@ public actor CommunityDragonService {
                     replacement = cleanParts.count >= 2 ? cleanParts[1] : (cleanParts.first ?? "")
                 } else if tplName == "ii" || tplName == "ai" || tplName == "si" || tplName == "ci" || tplName == "bi" {
                     replacement = parts.first ?? ""
+                } else if tplName == "g" {
+                    // These draw an icon on the wiki that stands for a word.
+                    replacement = "\(parts.first ?? "") gold"
+                } else if tplName == "adaptive" {
+                    replacement = "\(parts.first ?? "") adaptive force"
+                } else if tplName == "critical damage" {
+                    replacement = "\(parts.first ?? "")%"
+                } else if tplName == "rutngt" {
+                    replacement = "\(parts.first ?? "") seconds"
+                } else if tplName == "rd", parts.count >= 2 {
+                    replacement = "\(parts[0]) (\(parts[1]) if ranged)"
                 } else {
                     replacement = parts.first ?? ""
                 }
@@ -415,8 +509,12 @@ public actor CommunityDragonService {
             s = next
         }
         // Strip remaining [[Target|Label]] or [[Link]]
-        s = s.replacingOccurrences(of: #"\[\[[^\]]*\|([^\]]+)\]\]"#, with: "$1", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"\[\[([^\]]+)\]\]"#, with: "$1", options: .regularExpression)
+        if let regex = wikiLinkLabelRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
+        }
+        if let regex = wikiLinkPlainRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
+        }
         return cleanGameMarkup(s)
     }
 
@@ -431,7 +529,8 @@ public actor CommunityDragonService {
                 if let arr = val as? [Any], let first = arr.first as? Double { return first }
                 return nil
             }()
-            guard let num else { continue }
+            // A nought stands for a value the file does not know: "Gain 0 additional Revives".
+            guard let num, num != 0 else { continue }
             let formatted: String = {
                 if abs(num.rounded() - num) < 0.001 {
                     return "\(Int(num.rounded()))"
@@ -475,12 +574,31 @@ public actor CommunityDragonService {
         result = result.replacingOccurrences(of: "<br>", with: " ")
         result = result.replacingOccurrences(of: "<br/>", with: " ")
         // Strip XML/HTML tags like <scaleAP>, </status>, etc.
-        result = result.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        if let regex = htmlTagRegex {
+            result = regex.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: (result as NSString).length), withTemplate: "")
+        }
+        result = result.replacingOccurrences(of: #"\blink=\S*"#, with: "", options: .regularExpression)
         // Strip unresolved template variables like @Damage@ cleanly
-        result = result.replacingOccurrences(of: "@[^@]+@", with: "•", options: .regularExpression)
+        if let regex = templateVarRegex {
+            result = regex.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: (result as NSString).length), withTemplate: "•")
+        }
+        // The client puts icons and shared phrases here: "%i:scaleCrit% 25% Crit chance", "{{ Item_Keyword_OnHit }} effects"
+        result = result.replacingOccurrences(of: #"%i:\w+%"#, with: "", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"\{\{\s*\w*OnHit\w*\s*\}\}"#, with: "on-hit", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"\s*\{\{[^}]*\}\}"#, with: "", options: .regularExpression)
+        // A value nobody knows leaves a gap. The sentence closes over it: "gain • Move Speed for • seconds" becomes "gain Move Speed for a few seconds".
+        if result.contains("•") {
+            for (gap, words) in valueGaps { result = result.replacingOccurrences(of: gap, with: words, options: .regularExpression) }
+        }
         // Collapse extra spaces
-        result = result.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let regex = multiSpaceRegex {
+            result = regex.stringByReplacingMatches(in: result, range: NSRange(location: 0, length: (result as NSString).length), withTemplate: " ")
+        }
+        result = result.replacingOccurrences(of: #"\s+([.,;:])"#, with: "$1", options: .regularExpression)
+        // "Gain + 2500 gold", where an icon stood between the sign and the number
+        result = result.replacingOccurrences(of: #"\+ (?=\d)"#, with: "+", options: .regularExpression)
+        result = result.replacingOccurrences(of: #"([.!?]\s+)on-hit"#, with: "$1On-hit", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.hasPrefix("on-hit") ? "On-hit" + result.dropFirst(6) : result
     }
 
     // MARK: - Champion Skins (for Profile Background Picker)
@@ -513,6 +631,30 @@ public actor CommunityDragonService {
             return []
         }
         return []
+    }
+
+    // MARK: - Ability Icons (for the In Game console)
+
+    /// The icons of Q, W, E and R, in that order. Empty when the champion or the network is missing.
+    public func fetchAbilityIcons(championId: Int) async -> [URL] {
+        if let cached = abilityIconCache[championId] { return cached }
+        let file = cacheDirectory.appendingPathComponent("ability_icons_\(championId).json")
+        if let cached = readCache(file, maxAge: 14 * 86400), let known = try? JSONDecoder().decode([URL].self, from: cached), known.count == 4 {
+            abilityIconCache[championId] = known
+            return known
+        }
+        let base = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/"
+        guard championId > 0, let url = URL(string: "\(base)v1/champions/\(championId).json"),
+              let (data, _) = try? await session.data(from: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let spells = root["spells"] as? [[String: Any]] else { return [] }
+        let icons = ["q", "w", "e", "r"].compactMap { key -> URL? in
+            guard let spell = spells.first(where: { ($0["spellKey"] as? String)?.lowercased() == key }), let path = spell["abilityIconPath"] as? String else { return nil }
+            return URL(string: base + path.replacingOccurrences(of: "/lol-game-data/assets/", with: "").lowercased())
+        }
+        guard icons.count == 4 else { return [] }
+        abilityIconCache[championId] = icons
+        if let encoded = try? JSONEncoder().encode(icons) { try? encoded.write(to: file, options: .atomic) }
+        return icons
     }
 
     // MARK: - Challenge Title Catalog (CommunityDragon challenges.json)
@@ -817,18 +959,10 @@ public actor CommunityDragonService {
         for key in keys {
             if line.contains("[\"\(key)\"]") || line.hasPrefix("\(key) ") || line.hasPrefix("\(key)=") {
                 guard let eqIdx = line.firstIndex(of: "=") else { continue }
-                let rhs = line[line.index(after: eqIdx)...]
-                    .split(separator: "-").first.map(String.init) // strip trailing `-- comment` if any
-                let cleaned = (rhs ?? String(line[line.index(after: eqIdx)...]))
-                    .trimmingCharacters(in: CharacterSet(charactersIn: " ,\t"))
-                if let num = Double(cleaned) {
-                    return num
-                }
-                // Handle negative numbers like `-20` cleanly
                 let rawRhs = String(line[line.index(after: eqIdx)...])
                     .components(separatedBy: "--").first ?? ""
-                let trimmedNeg = rawRhs.trimmingCharacters(in: CharacterSet(charactersIn: " ,\t"))
-                if let num = Double(trimmedNeg) {
+                let cleaned = rawRhs.trimmingCharacters(in: CharacterSet(charactersIn: " ,\t"))
+                if let num = Double(cleaned) {
                     return num
                 }
             }

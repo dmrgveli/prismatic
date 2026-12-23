@@ -1,633 +1,412 @@
 import SwiftUI
 
+/// Challenges, the champions they still ask for, and the titles they pay.
 public struct ChallengesView: View {
-    public enum ViewMode: String, CaseIterable, Identifiable {
-        case byChallenge = "BY CHALLENGE"
-        case byChampion = "BY CHAMPION"
-        case byTitle = "BY TITLE"
-        public var id: String { rawValue }
-    }
-
-    public enum CompletionFilter: String, CaseIterable, Identifiable {
-        case all = "ALL"
-        case missing = "MISSING"
-        case completed = "DONE"
-        public var id: String { rawValue }
-    }
-
-    public enum TitleStatusFilter: String, CaseIterable, Identifiable {
-        case all = "ALL"
-        case locked = "LOCKED"
-        case unlocked = "UNLOCKED"
-        public var id: String { rawValue }
-    }
+    private enum Tab: String, CaseIterable { case challenges = "Challenges", champions = "By champion", titles = "Titles" }
+    private enum Place: Hashable { case challenge(Int64), champion(Int), title(Int64) }
+    private enum Only: String, CaseIterable { case all = "All", champions = "By champion", other = "Everything else" }
+    private enum TitlePart: String, CaseIterable { case locked = "To earn", unlocked = "Yours", event = "Events", all = "All" }
+    private enum Order: String, CaseIterable { case fewest = "Nearly done", most = "Most to do", name = "Name" }
 
     @Environment(AppState.self) private var appState
-    @Environment(\.modeAccent) private var modeAccent
-    @Namespace private var challengeModeNS
-    @State private var mode: ViewMode = .byChallenge
-    @State private var challengeSearch: String = ""
-    @State private var championSearch: String = ""
-    @State private var titleSearch: String = ""
-    @State private var titleFilter: TitleStatusFilter = .all
-    @State private var selectedCategory: String = "ALL"
-    @State private var championTrackedOnly: Bool = true
-    @State private var completionFilter: CompletionFilter = .all
-    @State private var selectedChallengeId: Int64?
-    @State private var selectedChampionId: Int?
-    @State private var selectedTitleId: Int64?
-    @State private var inspectedTitleSubChallengeId: Int64?
+    @State private var tab: Tab = .challenges
+    /// What was opened on top of the tab, one after another.
+    @State private var path: [Place] = []
+    @State private var challengeSearch = ""
+    @State private var category = "All"
+    @State private var only: Only = .all
+    @State private var championSearch = ""
+    @State private var order: Order = .fewest
+    @State private var titleSearch = ""
+    @State private var titlePart: TitlePart = .locked
+    @State private var shownTitles = 40
 
-    public init() {}
+    // Worked out once per change of the data, not with every keystroke.
+    @State private var cachedChallengeById: [Int64: LCUChallenge] = [:]
+    @State private var cachedChampionProgress: [Int: (done: Int, total: Int)] = [:]
+    @State private var cachedResolvedTitles: [ResolvedTitle] = []
+
+    #if DEBUG
+    /// Opens an inner page at once, so that it can be drawn without a click.
+    enum Preview { case challenge(Int64), champion(Int), title(Int64), champions, titles }
+    static var preview: Preview?
+    #endif
+
+    public init() {
+        #if DEBUG
+        switch Self.preview {
+        case .challenge(let id): _path = State(initialValue: [.challenge(id)])
+        case .champion(let id): _path = State(initialValue: [.champion(id)])
+        case .title(let id): _path = State(initialValue: [.title(id)])
+        case .champions: _tab = State(initialValue: .champions)
+        case .titles: _tab = State(initialValue: .titles)
+        case nil: break
+        }
+        #endif
+    }
+
+    private var fingerprint: String {
+        let sum = appState.challenges.reduce(into: 0) { $0 &+= Int($1.currentValue ?? 0) }
+        return "\(appState.challenges.count)-\(sum)-\(appState.unlockedTitles.count)-\(appState.allClientTitles.count)-\(appState.staticData.championsById.count)-\(appState.staticData.titleCatalog.count)-\(appState.challengeSummary?.title?.itemId ?? -1)"
+    }
+
+    private func rebuildCaches() {
+        let byId = Dictionary(appState.challenges.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let tracked = appState.challenges.filter(\.isChampionTracked).map { (challenge: $0, done: $0.completedChampionSet, allowed: $0.eligibleChampionIdSet) }
+        var progress: [Int: (done: Int, total: Int)] = [:]
+        for champion in appState.staticData.allChampionsSorted {
+            let asked = tracked.filter { $0.allowed?.contains(champion.id) ?? true }
+            progress[champion.id] = (asked.filter { $0.done.contains(champion.id) }.count, asked.count)
+        }
+        cachedChallengeById = byId
+        cachedChampionProgress = progress
+        cachedResolvedTitles = buildResolvedTitles(challengeById: byId)
+    }
 
     public var body: some View {
-        GeometryReader { geo in
-            let isCompact = geo.size.width < 760
-            let listWidth = min(max(geo.size.width * 0.32, 230), 310)
-
-            VStack(spacing: 0) {
-                if appState.challenges.isEmpty {
-                    emptyChallengesState
-                } else {
-                    Group {
-                        switch mode {
-                        case .byChallenge:
-                            byChallengeLayout(isCompact: isCompact, listWidth: listWidth)
-                        case .byChampion:
-                            byChampionLayout(isCompact: isCompact, listWidth: listWidth)
-                        case .byTitle:
-                            byTitleSplitLayout(isCompact: isCompact, listWidth: listWidth)
-                        }
-                    }
-                    .id(mode)
-                    .transition(.opacity)
-                    .animation(.easeOut(duration: 0.16), value: mode)
-                }
+        TabPages(scope: "challenges", tabs: Tab.allCases, tab: Binding { tab } set: { tab = $0; path = [] }, title: { $0.rawValue }, key: "\(tab.rawValue)-\(path.count)-\(path.last.map { "\($0)" } ?? "")-\(appState.challenges.isEmpty)") {
+            EmptyView()
+        } extra: {
+            if appState.isLoadingChallenges {
+                SkinSpinner(size: 24).frame(width: 28, height: 28)
+            } else {
+                SkinIconButton(.refresh, "Read your challenges again") { Task { await appState.refreshChallenges() } }.disabled(!appState.isConnected)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(AppTheme.canvas)
-        }
-    }
-
-    private var emptyChallengesState: some View {
-        ZStack {
-            PaperHalftoneShaderBackdrop(accent: modeAccent, spacing: 14, opacity: 0.24)
-            VStack(spacing: 12) {
-                EditorialLabel("CHALLENGES")
-                Text("OPEN LEAGUE CLIENT TO LOAD YOUR CHALLENGE MATRIX")
-                    .font(.system(size: 14, weight: .black))
-                    .foregroundStyle(AppTheme.inkPrimary)
-                Button("REFRESH FROM CLIENT") {
-                    Task { await appState.refreshChallenges() }
-                }
-                .buttonStyle(EditorialOutlineButtonStyle())
-                .disabled(!appState.isConnected)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    // MARK: - Mode Switcher (Brutalist 2-Way Toggle)
-
-    private var modeSwitcher: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(ViewMode.allCases.enumerated()), id: \.element.id) { idx, m in
-                SavilleSegmentButton(
-                    m.rawValue,
-                    isSelected: mode == m,
-                    accent: modeAccent,
-                    horizontalPadding: 4,
-                    verticalPadding: 4,
-                    namespace: challengeModeNS
-                ) {
-                    mode = m
-                }
-                .overlay(alignment: .trailing) {
-                    if idx < ViewMode.allCases.count - 1 {
-                        Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                    }
-                }
-            }
-        }
-        .frame(height: 30)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-    }
-
-    // MARK: - By Challenge Mode
-
-    private var categories: [String] {
-        ["ALL"] + Set(appState.challenges.map(\.normalizedCategory)).sorted()
-    }
-
-    private var filteredChallenges: [LCUChallenge] {
-        appState.challenges.filter { ch in
-            if championTrackedOnly && !ch.isChampionTracked { return false }
-            if selectedCategory != "ALL" && ch.normalizedCategory != selectedCategory { return false }
-            if !challengeSearch.isEmpty {
-                return ch.name.localizedCaseInsensitiveContains(challengeSearch)
-                    || (ch.descriptionShort ?? "").localizedCaseInsensitiveContains(challengeSearch)
-            }
-            return true
-        }
-    }
-
-    @ViewBuilder
-    private func byChallengeLayout(isCompact: Bool, listWidth: CGFloat) -> some View {
-        let list = filteredChallenges
-        let active = list.first { $0.id == selectedChallengeId } ?? list.first
-
-        if isCompact {
-            VStack(spacing: 0) {
-                challengeLedgerList(list: list, activeId: active?.id)
-                    .frame(height: 240)
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                if let active {
-                    challengeDetailPane(challenge: active)
-                }
-            }
-        } else {
-            HStack(spacing: 0) {
-                challengeLedgerList(list: list, activeId: active?.id)
-                    .frame(width: listWidth)
-                Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                if let active {
-                    challengeDetailPane(challenge: active)
-                } else {
-                    VStack { EditorialLabel("SELECT A CHALLENGE") }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        }
-    }
-
-    private func challengeLedgerList(list: [LCUChallenge], activeId: Int64?) -> some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                modeSwitcher
-
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.inkMuted)
-                    TextField("SEARCH CHALLENGES...", text: $challengeSearch)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                }
-                .padding(8)
-                .background(AppTheme.surface)
-                .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-
-                HStack {
-                    Toggle("CHAMPION-TRACKED", isOn: $championTrackedOnly)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkSecondary)
-                    Spacer()
-                    Button {
-                        Task { await appState.refreshChallenges() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.inkSecondary)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!appState.isConnected || appState.isLoadingChallenges)
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(categories, id: \.self) { cat in
-                            let selected = selectedCategory == cat
-                            Button {
-                                selectedCategory = cat
-                            } label: {
-                                Text(cat)
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(selected ? AppTheme.canvas : AppTheme.inkSecondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3.5)
-                                    .background(selected ? AppTheme.inkPrimary : AppTheme.surface)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .padding(12)
-            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(list) { ch in
-                        let isSelected = activeId == ch.id
-                        let eligibleCount = ch.eligibleChampions(from: appState.staticData.allChampionsSorted).count
-                        let doneCount = ch.completedChampionSet.count
-
-                        Button {
-                            selectedChallengeId = ch.id
-                        } label: {
-                            HStack(spacing: 0) {
-                                Rectangle()
-                                    .fill(isSelected ? modeAccent : Color.clear)
-                                    .frame(width: 3)
-
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        Text(ch.name)
-                                            .font(.system(size: 12, weight: isSelected ? .black : .semibold))
-                                            .foregroundStyle(isSelected ? AppTheme.inkPrimary : AppTheme.inkSecondary)
-                                            .lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        if ch.isChampionTracked {
-                                            Text("\(doneCount)/\(eligibleCount)")
-                                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(isSelected ? modeAccent : AppTheme.inkSecondary)
-                                        }
-                                    }
-
-                                    HStack(spacing: 6) {
-                                        Text(ch.tierTransitionText)
-                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(ch.isMaxTier ? modeAccent : AppTheme.inkSecondary)
-                                        Spacer()
-                                        if let rem = ch.remainingToNextTier, !ch.isMaxTier {
-                                            Text("\(Int(ceil(rem))) TO \(ch.shortNextTierName)")
-                                                .font(.system(size: 9, weight: .black, design: .monospaced))
-                                                .foregroundStyle(isSelected ? modeAccent : AppTheme.inkMuted)
-                                        } else if ch.isMaxTier {
-                                            Text("MAX")
-                                                .font(.system(size: 9, weight: .black, design: .monospaced))
-                                                .foregroundStyle(modeAccent)
-                                        }
-                                    }
-
-                                    let ratio = ch.nextTierThreshold != nil
-                                        ? ch.progressFraction
-                                        : (ch.isChampionTracked && eligibleCount > 0 ? min(Double(doneCount) / Double(eligibleCount), 1.0) : ch.progressFraction)
-                                    SavilleSignalReadout(
-                                        fraction: ratio,
-                                        segments: 12,
-                                        activeColor: isSelected ? modeAccent : AppTheme.inkSecondary,
-                                        cellHeight: 3
-                                    )
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 10)
-                            }
-                            .background(isSelected ? AppTheme.surface : Color.clear)
-                            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .background(AppTheme.panel)
-    }
-
-    private func challengeDetailPane(challenge: LCUChallenge) -> some View {
-        let completedSet = challenge.completedChampionSet
-        // Strictly restrict to eligible champions for this challenge (`availableIds`)!
-        let eligibleRoster = challenge.eligibleChampions(from: appState.staticData.allChampionsSorted)
-        let displayedChamps = eligibleRoster.filter { champ in
-            if !championSearch.isEmpty && !champ.name.localizedCaseInsensitiveContains(championSearch) {
-                return false
-            }
-            let isDone = completedSet.contains(champ.id)
-            switch completionFilter {
-            case .all: return true
-            case .missing: return !isDone
-            case .completed: return isDone
-            }
-        }
-        let completedInPool = eligibleRoster.filter { completedSet.contains($0.id) }.count
-        let missingInPool = max(eligibleRoster.count - completedInPool, 0)
-
-        return VStack(spacing: 0) {
-            // Editorial Poster Header
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            EditorialLabel(challenge.normalizedCategory, color: modeAccent)
-                            if let level = challenge.currentLevel, level != "NONE" {
-                                EditorialTag(level, color: AppTheme.inkSecondary)
-                            }
-                            if challenge.hasRestrictedChampionPool {
-                                EditorialTag("ELIGIBLE POOL: \(eligibleRoster.count)", color: modeAccent)
-                            }
-                        }
-
-                        Text(challenge.name.uppercased())
-                            .font(.system(size: 26, weight: .black, design: .default))
-                            .tracking(-0.6)
-                            .foregroundStyle(AppTheme.inkPrimary)
-                            .lineLimit(2)
-
-                        if let desc = challenge.description ?? challenge.descriptionShort {
-                            Text(desc)
-                                .font(.caption)
-                                .foregroundStyle(AppTheme.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-
-                    Spacer(minLength: 8)
-
-                    if challenge.isChampionTracked {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                                Text("\(completedInPool)")
-                                    .font(.system(size: 28, weight: .black, design: .monospaced))
-                                    .foregroundStyle(modeAccent)
-                                Text("/\(eligibleRoster.count)")
-                                    .font(.system(size: 18, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkMuted)
-                            }
-                            Text("\(missingInPool) MISSING")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(AppTheme.inkSecondary)
-                        }
-                    }
-                }
-
-                // Next-Tier Progress Bar Strip
-                if let nextTarget = challenge.nextTierThreshold, nextTarget > 0 {
-                    let curVal = challenge.currentValue ?? 0
-                    let rem = max(nextTarget - curVal, 0)
-                    let pct = Int(challenge.progressFraction * 100)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            EditorialLabel("NEXT TIER: \(challenge.tierTransitionText)", color: modeAccent)
-                            Spacer()
-                            Text("\(Int(curVal)) / \(Int(nextTarget))  •  \(Int(ceil(rem))) LEFT (\(pct)%)")
-                                .font(.system(size: 10, weight: .black, design: .monospaced))
-                                .foregroundStyle(AppTheme.inkPrimary)
-                        }
-                        SavilleSignalReadout(
-                            fraction: challenge.progressFraction,
-                            segments: 20,
-                            activeColor: modeAccent,
-                            cellHeight: 6
-                        )
-                    }
-                    .padding(10)
-                    .background(AppTheme.surface)
-                    .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-                } else if challenge.isMaxTier {
-                    HStack {
-                        EditorialTag("MAX TIER REACHED (\(challenge.currentLevel ?? "CHALLENGER"))", color: modeAccent, filled: true)
-                        Spacer()
-                    }
-                }
-
-                // Adaptive Filter Bar
-                if challenge.isChampionTracked {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            completionFilterStrip
-                            Spacer(minLength: 8)
-                            championSearchField.frame(width: 200)
-                        }
-                        VStack(alignment: .leading, spacing: 8) {
-                            completionFilterStrip
-                            championSearchField
-                        }
-                    }
-                }
-            }
-            .padding(18)
-            .background(AppTheme.panel)
-
-            Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-            // Monochrome -> Color Portrait Grid
-            if !challenge.isChampionTracked {
-                VStack(spacing: 8) {
-                    EditorialLabel("NON-CHAMPION CHALLENGE")
-                    Text("CURRENT VALUE: \(Int(challenge.currentValue ?? 0))  •  NEXT TIER: \(Int(challenge.nextThreshold ?? 0))")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(AppTheme.inkSecondary)
+        } page: {
+            if appState.challenges.isEmpty {
+                EmptyStage("Your challenges live in the client", message: "Open League of Legends. Prismatic then shows which challenges are close, and which champions they still need.") {
+                    Button("Read them from the client") { Task { await appState.refreshChallenges() } }.buttonStyle(EditorialPrimaryButtonStyle()).disabled(!appState.isConnected)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 70, maximum: 92), spacing: 10)], spacing: 12) {
-                        ForEach(displayedChamps) { champ in
-                            let isDone = completedSet.contains(champ.id)
-                            VStack(spacing: 5) {
-                                ZStack(alignment: .bottomTrailing) {
-                                    ChampionAvatarView(
-                                        champion: champ,
-                                        size: 58,
-                                        borderColor: isDone ? modeAccent : AppTheme.hairline,
-                                        monochrome: !isDone
-                                    )
-                                    if isDone {
-                                        Text("✓")
-                                            .font(.system(size: 10, weight: .black, design: .monospaced))
-                                            .foregroundStyle(AppTheme.canvas)
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 1)
-                                            .background(modeAccent)
-                                    }
-                                }
-                                Text(champ.name)
-                                    .font(.system(size: 10, weight: isDone ? .bold : .regular))
-                                    .foregroundStyle(isDone ? AppTheme.inkPrimary : AppTheme.inkMuted)
-                                    .lineLimit(1)
+                switch path.last {
+                case .challenge(let id): if let challenge = challengeById[id] { challengePage(challenge) } else { overview }
+                case .champion(let id): championPage(id)
+                case .title(let id): if let title = titles.first(where: { $0.itemId == id }) { titlePage(title) } else { overview }
+                case nil:
+                    switch tab {
+                    case .challenges: overview
+                    case .champions: championsPage
+                    case .titles: titlesPage
+                    }
+                }
+            }
+        }
+        .task(id: fingerprint) { rebuildCaches() }
+    }
+
+    private var challengeById: [Int64: LCUChallenge] { cachedChallengeById.isEmpty ? Dictionary(appState.challenges.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) : cachedChallengeById }
+    private var titles: [ResolvedTitle] { cachedResolvedTitles.isEmpty ? buildResolvedTitles(challengeById: challengeById) : cachedResolvedTitles }
+
+    private var backTitle: String {
+        guard path.count > 1 else { return tab == .challenges ? "Every challenge" : (tab == .champions ? "Every champion" : "Every title") }
+        switch path[path.count - 2] {
+        case .challenge(let id): return "Back to \(challengeById[id]?.name ?? "the challenge")"
+        case .champion(let id): return "Back to \(appState.championName(id))"
+        case .title(let id): return "Back to \(titles.first { $0.itemId == id }?.name ?? "the title")"
+        }
+    }
+
+    private var backButton: some View {
+        Button { _ = path.popLast() } label: {
+            HStack(spacing: 7) {
+                SkinGlyph(.left, size: 12)
+                Text(backTitle)
+            }
+        }
+        .buttonStyle(EditorialOutlineButtonStyle())
+        .keyboardShortcut(.cancelAction)
+    }
+
+    /// Champions a challenge still needs, the ones you play most first.
+    private func missing(_ challenge: LCUChallenge) -> [Int] {
+        guard challenge.isChampionTracked else { return [] }
+        let done = challenge.completedChampionSet, stats = appState.cachedChampionStatsById
+        return challenge.eligibleChampions(from: appState.staticData.allChampionsSorted).map(\.id).filter { !done.contains($0) }.sorted { (stats[$0]?.games ?? 0, $1) > (stats[$1]?.games ?? 0, $0) }
+    }
+
+    // MARK: - Every challenge
+
+    private var overview: some View {
+        let categories = ["All"] + Set(appState.challenges.map(\.normalizedCategory)).sorted().map(AppTheme.sentenceCase)
+        let list = appState.challenges.filter { challenge in
+            guard category == "All" || challenge.normalizedCategory.caseInsensitiveCompare(category) == .orderedSame else { return false }
+            guard only == .all || (only == .champions) == challenge.isChampionTracked else { return false }
+            return challengeSearch.isEmpty || challenge.name.localizedCaseInsensitiveContains(challengeSearch) || (challenge.descriptionShort ?? "").localizedCaseInsensitiveContains(challengeSearch)
+        }.sorted { a, b in
+            if a.isMaxTier != b.isMaxTier { return b.isMaxTier }
+            return a.progressFraction != b.progressFraction ? a.progressFraction > b.progressFraction : a.name < b.name
+        }
+        let near = appState.challenges.filter { !$0.isMaxTier && $0.nextTierThreshold != nil && $0.isCapstone != true && ($0.currentValue ?? 0) > 0 }.sorted { a, b in
+            a.isChampionTracked != b.isChampionTracked ? a.isChampionTracked : a.progressFraction > b.progressFraction
+        }.prefix(3)
+        return ArchivePage(spacing: 24) {
+            standing
+            if !near.isEmpty, challengeSearch.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("Closest to the next rank", size: 20)
+                    EvenGrid(minimum: 320, spacing: 18) {
+                        ForEach(Array(near.enumerated()), id: \.element.id) { i, challenge in ChallengeCard(challenge: challenge, next: missing(challenge), isLit: i == 0) { path.append(.challenge(challenge.id)) } }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                FilterLine(hint: "Search challenges", search: $challengeSearch) {
+                    SkinTabs(categories, selection: $category, padding: 9, folds: true) { $0 }
+                    SkinTabs(Only.allCases, selection: $only, padding: 9, folds: true) { $0.rawValue }
+                }
+                if list.isEmpty {
+                    NothingFound(title: "No such challenge", hint: "None of your challenges fits these filters.", action: ("Show every challenge", { challengeSearch = ""; category = "All"; only = .all }))
+                } else {
+                    ListSheet { ForEach(list) { row($0) } }
+                }
+            }
+        }
+    }
+
+    private func row(_ challenge: LCUChallenge, _ mark: Color? = nil) -> some View {
+        let asked = challenge.isChampionTracked ? challenge.eligibleChampions(from: appState.staticData.allChampionsSorted).count : 0
+        return ListRow(
+            face: .rank(challenge.currentLevel), title: challenge.name, tags: [(ChallengeRank.title(challenge.currentLevel), ChallengeRank.color(challenge.currentLevel))], note: challenge.descriptionShort ?? challenge.description ?? "",
+            cells: [
+                challenge.isMaxTier ? RowCell("Highest rank", "", AppTheme.gold, width: 150) : RowCell(ChallengeRank.number(challenge.remainingToNextTier.map(ceil)), "more for \(ChallengeRank.title(challenge.nextLevel))", ChallengeRank.color(challenge.nextLevel), width: 150),
+                asked > 0 ? RowCell("\(challenge.completedChampionSet.count) of \(asked)", "champions", width: 96) : RowCell(ChallengeRank.number(challenge.currentValue), "so far", width: 96)
+            ],
+            mark: mark, meter: (challenge.isMaxTier ? 1 : challenge.progressFraction, challenge.isMaxTier ? AppTheme.gold : ChallengeRank.color(challenge.nextLevel))
+        ) { path.append(.challenge(challenge.id)) }
+    }
+
+    /// Your standing over all challenges.
+    private var standing: some View {
+        let summary = appState.challengeSummary, all = appState.challenges.filter { $0.isCapstone != true }, high = all.filter { LCUChallenge.tierRank($0.currentLevel) >= 7 }.count
+        let tracked = appState.challenges.filter(\.isChampionTracked), top = appState.challenges.filter(\.isMaxTier).count
+        return HStack(spacing: 24) {
+            ChallengeCrest(level: summary?.overallChallengeLevel, size: 128)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ChallengeRank.title(summary?.overallChallengeLevel)).font(AppTheme.title(42)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1).minimumScaleFactor(0.6)
+                Text(summary?.totalChallengeScore.map { "\($0.formatted()) challenge points" } ?? "Points are read from the client").font(AppTheme.font(16)).foregroundStyle(AppTheme.inkPrimary)
+                if let title = summary?.title?.name, !title.isEmpty { Text("You wear the title \(title)").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary) }
+            }
+            .frame(minWidth: 230, alignment: .leading)
+            FigureStrip(minimum: 132) {
+                FigureCell(label: "Challenges", value: "\(all.count)", note: "\(tracked.count) by champion")
+                FigureCell(label: "Master or higher", value: "\(high)", note: top == 0 ? "none at the top yet" : "\(top) at the very top", color: AppTheme.gold)
+                FigureCell(label: "Titles", value: "\(titles.filter(\.isUnlocked).count)", note: "of \(titles.count)")
+            }
+        }
+    }
+
+    // MARK: - One challenge
+
+    private func challengePage(_ challenge: LCUChallenge) -> some View {
+        let roster = challenge.isChampionTracked ? challenge.eligibleChampions(from: appState.staticData.allChampionsSorted) : []
+        let parts = children(of: challenge), prizes = titles.filter { $0.challengeId == challenge.id }
+        return ArchivePage(spacing: 22) {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .top, spacing: 24) {
+                    ChallengeCrest(level: challenge.currentLevel, size: 126)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(challenge.name).font(AppTheme.name(38, challenge.name)).foregroundStyle(AppTheme.inkPrimary).lineLimit(2).minimumScaleFactor(0.55)
+                        Text(challenge.description ?? challenge.descriptionShort ?? "").font(AppTheme.font(16)).foregroundStyle(AppTheme.inkPrimary).fixedSize(horizontal: false, vertical: true)
+                        FlowRow(spacing: 9, lineSpacing: 7) {
+                            EditorialTag(ChallengeRank.title(challenge.currentLevel), color: ChallengeRank.color(challenge.currentLevel), filled: true)
+                            if !challenge.isMaxTier { EditorialTag(ChallengeRank.goal(challenge), color: ChallengeRank.color(challenge.nextLevel)) }
+                            if challenge.hasRestrictedChampionPool { EditorialTag("Only for \(roster.count) champions", color: AppTheme.inkSecondary) }
+                            ForEach(prizes.prefix(3)) { EditorialTag("Pays the title \($0.name)", color: AppTheme.gold) }
+                        }
+                        .padding(.top, 3)
+                    }
+                    Spacer(minLength: 0)
+                    backButton
+                }
+                RankLadder(challenge: challenge)
+            }
+            .padding(22)
+            .skinPlate(AppTheme.panel, clips: false)
+            if !roster.isEmpty { DoneWall(champions: roster, done: challenge.completedChampionSet) { path.append(.champion($0)) } }
+            if !parts.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("Made up of \(parts.count) challenges", size: 20)
+                    ListSheet { ForEach(parts) { row($0) } }
+                }
+            }
+        }
+    }
+
+    // MARK: - Champions
+
+    private var championsPage: some View {
+        let list = appState.staticData.allChampionsSorted.filter { championSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(championSearch) || $0.alias.localizedCaseInsensitiveContains(championSearch) }
+        let left = { (id: Int) -> Int in cachedChampionProgress[id].map { $0.total - $0.done } ?? 0 }
+        let played = { (id: Int) -> Int in appState.cachedChampionStatsById[id]?.games ?? 0 }
+        let open = { (id: Int) in path.append(.champion(id)) }
+        let face = { (id: Int) -> FaceShelf.Face in
+            let rest = left(id), total = cachedChampionProgress[id]?.total ?? 0
+            return FaceShelf.Face(id: id, value: rest == 0 ? "All \(total) done" : "\(rest) to do", note: rest == 0 ? "" : "of \(total)", color: rest == 0 ? AppTheme.win : AppTheme.inkPrimary)
+        }
+        // Who needs the least, and of those the ones you play anyway.
+        let next = list.map(\.id).filter { left($0) > 0 }.sorted { left($0) != left($1) ? left($0) < left($1) : played($0) > played($1) }.prefix(6)
+        let steps: [(title: String, range: ClosedRange<Int>)] = [("One to go", 1...1), ("Two to go", 2...2), ("Three to go", 3...3), ("Four or five to go", 4...5), ("Six to nine to go", 6...9), ("Ten and more to go", 10...9999), ("All done", 0...0)]
+        return ArchivePage(spacing: 18) {
+            FilterLine(hint: "Search champions", search: $championSearch, title: "What everybody still has to do") { SkinTabs(Order.allCases, selection: $order, padding: 10) { $0.rawValue } }
+            if list.isEmpty {
+                NothingFound(title: "No such champion", hint: "Nobody fits this search.", action: ("Show everybody", { championSearch = "" }))
+            } else if !championSearch.isEmpty || order == .name {
+                FaceShelf(title: championSearch.isEmpty ? "Everybody" : "Found", hint: "\(list.count) \(list.count == 1 ? "champion" : "champions")", faces: list.map { face($0.id) }, open: open)
+            } else {
+                if order == .fewest, !next.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SkinHeading("Play one of these next", size: 20)
+                        ChampWall(width: 158) {
+                            ForEach(Array(next.enumerated()), id: \.element) { i, id in
+                                ChampCard(champion: appState.staticData.championsById[id], top: "\(left(id)) to do", name: appState.championName(id), note: "of \(cachedChampionProgress[id]?.total ?? 0) challenges", isLit: i == 0, seed: 20 + i) { open(id) }
                             }
                         }
+                    }
+                }
+                ForEach(order == .most ? steps.dropLast().reversed() + [steps[steps.count - 1]] : steps, id: \.title) { step in
+                    let faces = list.map(\.id).filter { step.range.contains(left($0)) }.sorted { left($0) != left($1) ? (left($0) < left($1)) == (order == .fewest) : played($0) > played($1) }.map(face)
+                    FaceShelf(title: step.title, hint: faces.count == 1 ? "" : "\(faces.count) champions", faces: faces, open: open)
+                }
+            }
+        }
+    }
+
+    private func championPage(_ id: Int) -> some View {
+        let asked = appState.challenges.filter { $0.isChampionEligible(id) }.sorted { $0.progressFraction > $1.progressFraction }
+        let missing = asked.filter { !$0.completedChampionSet.contains(id) }, done = asked.filter { $0.completedChampionSet.contains(id) }, own = appState.cachedChampionStatsById[id]
+        return ArchivePage(spacing: 22) {
+            HeroBanner(champion: appState.staticData.championsById[id], title: appState.championName(id), height: 230) {
+                BannerFigures {
+                    BannerFigure("\(missing.count)", missing.count == 1 ? "challenge to do" : "challenges to do")
+                    BannerFigure("\(done.count)", "done", AppTheme.win)
+                    if let own, own.games > 0 { BannerFigure(String(format: "%.0f%%", own.winRate), "won in \(own.games) \(own.games == 1 ? "game" : "games")", own.winRate >= 50 ? AppTheme.win : AppTheme.loss) }
+                }
+                backButton.padding(.top, 2)
+            }
+            if !missing.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("Still to do", size: 20)
+                    ListSheet { ForEach(missing) { row($0) } }
+                }
+            }
+            if !done.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("Done", size: 20)
+                    ListSheet { ForEach(done) { row($0, AppTheme.win) } }
+                }
+            }
+        }
+    }
+
+    // MARK: - Titles
+
+    private var titlesPage: some View {
+        let known = challengeById, target = titles.first { $0.itemId == appState.targetTitleId }
+        let list = titles.filter { title in
+            switch titlePart {
+            case .locked: guard !title.isUnlocked, title.challengeId != nil else { return false }
+            case .unlocked: guard title.isUnlocked else { return false }
+            case .event: guard !title.isUnlocked, title.challengeId == nil else { return false }
+            case .all: break
+            }
+            return titleSearch.isEmpty || title.name.localizedCaseInsensitiveContains(titleSearch) || (title.challengeId.flatMap { known[$0]?.name } ?? "").localizedCaseInsensitiveContains(titleSearch)
+        }
+        return ArchivePage(spacing: 22) {
+            if let target, titleSearch.isEmpty {
+                Button { path.append(.title(target.itemId)) } label: {
+                    HStack(spacing: 20) {
+                        ChallengeCrest(level: target.requiredLevel, size: 84)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("The title you are after").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary)
+                            TitlePlate(title: target.name, size: 40)
+                            SkinMeter(target.progress, color: AppTheme.accent, segments: 30).frame(height: 11).frame(maxWidth: 420)
+                        }
+                        Spacer(minLength: 0)
+                        Figure(String(format: "%.0f%%", target.progress * 100), size: 42, color: AppTheme.accent)
                     }
                     .padding(18)
+                    .skinPlate(AppTheme.panel, AppTheme.accent)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(PressStyle())
             }
-        }
-    }
-
-    private var completionFilterStrip: some View {
-        HStack(spacing: 0) {
-            ForEach(CompletionFilter.allCases) { f in
-                let isSelected = completionFilter == f
-                Button {
-                    completionFilter = f
-                } label: {
-                    Text(f.rawValue)
-                        .font(.system(size: 10, weight: .black, design: .monospaced))
-                        .foregroundStyle(isSelected ? AppTheme.canvas : AppTheme.inkSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(isSelected ? AppTheme.inkPrimary : AppTheme.surface)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-    }
-
-    private var championSearchField: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.caption2)
-                .foregroundStyle(AppTheme.inkMuted)
-            TextField("FILTER CHAMPION...", text: $championSearch)
-                .textFieldStyle(.plain)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(AppTheme.surface)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
-    }
-
-    // MARK: - By Champion Mode (Strictly Eligible Challenges Only)
-
-    @ViewBuilder
-    private func byChampionLayout(isCompact: Bool, listWidth: CGFloat) -> some View {
-        let champs = appState.staticData.allChampionsSorted.filter {
-            championSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(championSearch)
-        }
-        let activeChamp = champs.first { $0.id == selectedChampionId } ?? champs.first
-
-        if isCompact {
-            VStack(spacing: 0) {
-                championLedgerList(champs: champs, activeId: activeChamp?.id)
-                    .frame(height: 220)
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                if let activeChamp {
-                    championEligibleChallengesDetail(champ: activeChamp)
-                }
-            }
-        } else {
-            HStack(spacing: 0) {
-                championLedgerList(champs: champs, activeId: activeChamp?.id)
-                    .frame(width: listWidth)
-                Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                if let activeChamp {
-                    championEligibleChallengesDetail(champ: activeChamp)
-                }
-            }
-        }
-    }
-
-    private func championLedgerList(champs: [ChampionSummary], activeId: Int?) -> some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                modeSwitcher
-                championSearchField
-            }
-            .padding(12)
-            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(champs) { champ in
-                        let isSelected = activeId == champ.id
-                        let eligible = appState.challenges.filter { $0.isChampionEligible(champ.id) }
-                        let done = eligible.filter { $0.completedChampionSet.contains(champ.id) }.count
-
-                        Button {
-                            selectedChampionId = champ.id
-                        } label: {
-                            HStack(spacing: 10) {
-                                Rectangle()
-                                    .fill(isSelected ? modeAccent : Color.clear)
-                                    .frame(width: 3, height: 32)
-                                ChampionAvatarView(champion: champ, size: 28, monochrome: !isSelected)
-                                Text(champ.name.uppercased())
-                                    .font(.system(size: 11, weight: isSelected ? .black : .semibold))
-                                    .foregroundStyle(isSelected ? AppTheme.inkPrimary : AppTheme.inkSecondary)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text("\(done)/\(eligible.count)")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(isSelected ? modeAccent : AppTheme.inkMuted)
-                            }
-                            .padding(.trailing, 10)
-                            .padding(.vertical, 6)
-                            .background(isSelected ? AppTheme.surface : Color.clear)
-                            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-                            .contentShape(Rectangle())
+            VStack(alignment: .leading, spacing: 12) {
+                FilterLine(hint: "Search titles", search: $titleSearch, title: titlePart == .unlocked ? "\(list.count) titles are yours" : (titlePart == .event ? "Titles from events and past seasons" : "Titles, the closest first")) { SkinTabs(TitlePart.allCases, selection: $titlePart, padding: 10) { $0.rawValue } }
+                if list.isEmpty {
+                    NothingFound(title: "No such title", hint: "None of the titles fits these filters.", action: ("Show every title", { titleSearch = ""; titlePart = .all }))
+                } else {
+                    ListSheet {
+                        ForEach(list.prefix(shownTitles)) { title in
+                            ListRow(
+                                face: .rank(title.requiredLevel), title: title.name, tags: title.isUnlocked ? [("Yours", AppTheme.win)] : (title.itemId == appState.targetTitleId ? [("Your goal", AppTheme.accent)] : []),
+                                note: title.challengeId.flatMap { known[$0]?.name }.map { "\($0), \(ChallengeRank.title(title.requiredLevel))" } ?? "From an event or a past season",
+                                cells: title.isUnlocked || title.challengeId == nil ? [] : [RowCell(String(format: "%.0f%%", title.progress * 100), title.targetValue > 0 ? "\(ChallengeRank.number(title.currentValue)) of \(ChallengeRank.number(title.targetValue))" : "", title.progress >= 0.75 ? AppTheme.win : AppTheme.inkPrimary, width: 130)],
+                                meter: title.isUnlocked || title.challengeId == nil ? nil : (title.progress, title.progress >= 0.75 ? AppTheme.win : ChallengeRank.color(title.requiredLevel))
+                            ) { path.append(.title(title.itemId)) }
                         }
-                        .buttonStyle(.plain)
+                    }
+                    if list.count > shownTitles {
+                        Button("Show \(min(60, list.count - shownTitles)) more of \(list.count)") { withAnimation(AppTheme.skin.arrive) { shownTitles += 60 } }.buttonStyle(EditorialOutlineButtonStyle()).controlSize(.large).frame(maxWidth: .infinity)
                     }
                 }
             }
         }
-        .background(AppTheme.panel)
     }
 
-    private func championEligibleChallengesDetail(champ: ChampionSummary) -> some View {
-        let eligible = appState.challenges.filter { $0.isChampionEligible(champ.id) }
-        let missing = eligible.filter { !$0.completedChampionSet.contains(champ.id) }
-        let completed = eligible.filter { $0.completedChampionSet.contains(champ.id) }
-
-        return ScrollView {
+    private func titlePage(_ title: ResolvedTitle) -> some View {
+        let root = title.challengeId.flatMap { challengeById[$0] }, parts = root.map(children) ?? [], isGoal = appState.targetTitleId == title.itemId
+        let feeding = [root?.id].compactMap { $0 } + parts.map(\.id), short = parts.filter { $0.progressFraction < 1 && !$0.isMaxTier }.sorted { $0.progressFraction > $1.progressFraction }.prefix(3)
+        return ArchivePage(spacing: 22) {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 14) {
-                    ChampionAvatarView(champion: champ, size: 56, borderColor: modeAccent)
-                    VStack(alignment: .leading, spacing: 4) {
-                        EditorialLabel("ELIGIBLE CHALLENGES ONLY")
-                        Text(champ.name.uppercased())
-                            .font(.system(size: 28, weight: .black))
-                            .tracking(-0.8)
-                            .foregroundStyle(AppTheme.inkPrimary)
-                        Text("\(missing.count) MISSING  •  \(completed.count) COMPLETED")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .foregroundStyle(modeAccent)
-                    }
-                    Spacer()
-                }
-                .padding(.bottom, 8)
-                .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-
-                if !missing.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        EditorialLabel("MISSING (\(missing.count))", color: AppTheme.inkPrimary)
-                        ForEach(missing) { ch in
-                            challengeLedgerRow(ch, completed: false)
+                HStack(alignment: .top, spacing: 24) {
+                    ChallengeCrest(level: title.requiredLevel, size: 120)
+                    VStack(alignment: .leading, spacing: 7) {
+                        TitlePlate(title: title.name, size: 48, color: title.isUnlocked ? AppTheme.win : AppTheme.inkPrimary)
+                        Text(root.map { "Paid by \($0.name) at \(ChallengeRank.title(title.requiredLevel))." } ?? "This title comes from an event or a past season.").font(AppTheme.font(16)).foregroundStyle(AppTheme.inkPrimary)
+                        if let text = root?.description ?? root?.descriptionShort { Text(text).font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary).fixedSize(horizontal: false, vertical: true) }
+                        HStack(spacing: 10) {
+                            if !feeding.isEmpty, !title.isUnlocked {
+                                if isGoal {
+                                    Button("Stop working on it") { appState.clearTargetTitle() }.buttonStyle(EditorialOutlineButtonStyle())
+                                } else {
+                                    Button("Make it my goal") { appState.pinTargetTitle(itemId: title.itemId, name: title.name, feedingChallengeIds: feeding) }.buttonStyle(EditorialPrimaryButtonStyle())
+                                }
+                            }
+                            backButton
                         }
+                        .padding(.top, 4)
+                    }
+                    Spacer(minLength: 0)
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Figure(title.isUnlocked ? "Yours" : String(format: "%.0f%%", title.progress * 100), size: 44, color: title.isUnlocked ? AppTheme.win : AppTheme.accent)
+                        if title.targetValue > 0 { Text("\(ChallengeRank.number(title.currentValue)) of \(ChallengeRank.number(title.targetValue))").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary) }
                     }
                 }
-
-                if !completed.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        EditorialLabel("COMPLETED (\(completed.count))", color: modeAccent)
-                        ForEach(completed) { ch in
-                            challengeLedgerRow(ch, completed: true)
-                        }
-                    }
+                SkinMeter(title.progress, color: title.isUnlocked ? AppTheme.win : AppTheme.accent, segments: 40).frame(height: 13)
+            }
+            .padding(22)
+            .skinPlate(AppTheme.panel, isGoal ? AppTheme.accent : .clear, clips: false)
+            if !short.isEmpty, !title.isUnlocked {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("The shortest way there", size: 20)
+                    EvenGrid(minimum: 320, spacing: 18) { ForEach(Array(short.enumerated()), id: \.element.id) { i, challenge in ChallengeCard(challenge: challenge, next: missing(challenge), isLit: i == 0) { path.append(.challenge(challenge.id)) } } }
                 }
             }
-            .padding(20)
+            if !parts.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    SkinHeading("All \(parts.count) challenges that count", size: 20)
+                    ListSheet { ForEach(parts) { row($0) } }
+                }
+            } else if let root, root.isChampionTracked {
+                DoneWall(champions: root.eligibleChampions(from: appState.staticData.allChampionsSorted), done: root.completedChampionSet) { path.append(.champion($0)) }
+            }
         }
     }
 
-    private func challengeLedgerRow(_ ch: LCUChallenge, completed: Bool) -> some View {
-        HStack(spacing: 10) {
-            Text(completed ? "✓" : "□")
-                .font(.system(size: 12, weight: .black, design: .monospaced))
-                .foregroundStyle(completed ? modeAccent : AppTheme.inkMuted)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(ch.name)
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(completed ? AppTheme.inkSecondary : AppTheme.inkPrimary)
-                if let desc = ch.descriptionShort ?? ch.description {
-                    Text(desc)
-                        .font(.caption2)
-                        .foregroundStyle(AppTheme.inkMuted)
-                        .lineLimit(1)
-                }
-            }
-            Spacer()
-            EditorialTag(ch.normalizedCategory, color: AppTheme.inkSecondary)
-        }
-        .padding(.vertical, 8)
-        .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-    }
+    private func children(of challenge: LCUChallenge) -> [LCUChallenge] { collectChildChallenges(for: challenge, from: challengeById) }
 
-    // MARK: - By Title Mode (Interactive Split: Title -> Required Challenge(s) -> Champion Grid)
+    // MARK: - Where titles come from
 
     private struct ResolvedTitle: Identifiable, Hashable {
         let itemId: Int64
@@ -669,7 +448,10 @@ public struct ChallengesView: View {
             }
         }
 
-        let cdragonById = Dictionary(uniqueKeysWithValues: appState.staticData.titleCatalog.map { ($0.itemId, $0) })
+        let cdragonById = Dictionary(
+            appState.staticData.titleCatalog.map { ($0.itemId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let cdragonByName = Dictionary(
             appState.staticData.titleCatalog.map { ($0.name.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
@@ -750,372 +532,6 @@ public struct ChallengesView: View {
         }
     }
 
-    @ViewBuilder
-    private func byTitleSplitLayout(isCompact: Bool, listWidth: CGFloat) -> some View {
-        let challengeById = Dictionary(uniqueKeysWithValues: appState.challenges.map { ($0.id, $0) })
-        let allResolved = buildResolvedTitles(challengeById: challengeById)
-        let filtered = allResolved.filter { item in
-            switch titleFilter {
-            case .all: break
-            case .locked: if item.isUnlocked { return false }
-            case .unlocked: if !item.isUnlocked { return false }
-            }
-            if !titleSearch.isEmpty {
-                let chName = item.challengeId.flatMap { challengeById[$0]?.name } ?? ""
-                return item.name.localizedCaseInsensitiveContains(titleSearch)
-                    || chName.localizedCaseInsensitiveContains(titleSearch)
-            }
-            return true
-        }
-        let activeTitle = filtered.first { $0.itemId == selectedTitleId } ?? filtered.first
-
-        if isCompact {
-            VStack(spacing: 0) {
-                titleLedgerList(items: filtered, activeId: activeTitle?.itemId, challengeById: challengeById)
-                    .frame(height: 240)
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                if let activeTitle {
-                    titleDetailInspector(title: activeTitle, challengeById: challengeById)
-                }
-            }
-        } else {
-            HStack(spacing: 0) {
-                titleLedgerList(items: filtered, activeId: activeTitle?.itemId, challengeById: challengeById)
-                    .frame(width: listWidth)
-                Rectangle().fill(AppTheme.hairline).frame(width: 1)
-                if let activeTitle {
-                    titleDetailInspector(title: activeTitle, challengeById: challengeById)
-                } else {
-                    VStack { EditorialLabel("SELECT A TITLE") }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-        }
-    }
-
-    private func titleLedgerList(
-        items: [ResolvedTitle],
-        activeId: Int64?,
-        challengeById: [Int64: LCUChallenge]
-    ) -> some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                modeSwitcher
-                titleStatusStrip
-                titleSearchBox
-            }
-            .padding(12)
-            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(items) { item in
-                        let isSelected = activeId == item.itemId
-                        let chName = item.challengeId.flatMap { challengeById[$0]?.name }
-                        Button {
-                            selectedTitleId = item.itemId
-                            inspectedTitleSubChallengeId = nil
-                        } label: {
-                            HStack(spacing: 0) {
-                                Rectangle()
-                                    .fill(isSelected ? modeAccent : Color.clear)
-                                    .frame(width: 3)
-
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        Text(item.name.uppercased())
-                                            .font(.system(size: 11, weight: isSelected ? .black : .bold))
-                                            .foregroundStyle(item.isUnlocked ? modeAccent : (isSelected ? AppTheme.inkPrimary : AppTheme.inkSecondary))
-                                            .lineLimit(1)
-                                        Spacer(minLength: 4)
-                                        Text(item.isUnlocked ? "✓" : String(format: "%.0f%%", item.progress * 100))
-                                            .font(.system(size: 10, weight: .black, design: .monospaced))
-                                            .foregroundStyle(item.isUnlocked ? modeAccent : AppTheme.inkSecondary)
-                                    }
-
-                                    Text((chName ?? "SPECIAL TITLE").uppercased())
-                                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(AppTheme.inkMuted)
-                                        .lineLimit(1)
-
-                                    GeometryReader { barGeo in
-                                        ZStack(alignment: .leading) {
-                                            Rectangle().fill(AppTheme.hairline)
-                                            Rectangle()
-                                                .fill(item.isUnlocked ? modeAccent : AppTheme.inkSecondary)
-                                                .frame(width: barGeo.size.width * item.progress)
-                                        }
-                                    }
-                                    .frame(height: 2)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                            }
-                            .background(isSelected ? AppTheme.surface : Color.clear)
-                            .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .background(AppTheme.panel)
-    }
-
-    private func titleDetailInspector(title: ResolvedTitle, challengeById: [Int64: LCUChallenge]) -> some View {
-        let rootChallenge = title.challengeId.flatMap { challengeById[$0] }
-        let childChallenges: [LCUChallenge] = rootChallenge.map { collectChildChallenges(for: $0, from: challengeById) } ?? []
-        let feedingIds: [Int64] = ([rootChallenge?.id].compactMap { $0 }) + childChallenges.map(\.id)
-        let isPinnedTarget = appState.targetTitleId == title.itemId
-        let inspectedChallenge: LCUChallenge? = {
-            if let subId = inspectedTitleSubChallengeId, let found = challengeById[subId] {
-                return found
-            }
-            if let rootChallenge, rootChallenge.isChampionTracked {
-                return rootChallenge
-            }
-            return childChallenges.first(where: \.isChampionTracked)
-        }()
-
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                // Title Poster Header
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .top, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 8) {
-                                EditorialTag(title.isUnlocked ? "UNLOCKED" : "LOCKED", color: title.isUnlocked ? modeAccent : AppTheme.inkMuted, filled: title.isUnlocked)
-                                if isPinnedTarget {
-                                    EditorialTag("★ TARGET TITLE", color: modeAccent, filled: true)
-                                }
-                                if let reqLvl = title.requiredLevel, !reqLvl.isEmpty {
-                                    EditorialTag("REQUIRED: \(reqLvl)", color: AppTheme.inkSecondary)
-                                }
-                                if let curLvl = rootChallenge?.currentLevel, curLvl != "NONE" {
-                                    EditorialTag("CURRENT: \(curLvl)", color: modeAccent)
-                                }
-                            }
-
-                            Text(title.name.uppercased())
-                                .font(.system(size: 28, weight: .black))
-                                .tracking(-0.8)
-                                .foregroundStyle(title.isUnlocked ? modeAccent : AppTheme.inkPrimary)
-
-                            if let rootChallenge {
-                                Text("REQUIRED CHALLENGE: \(rootChallenge.name.uppercased())")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkPrimary)
-                                if let desc = rootChallenge.description ?? rootChallenge.descriptionShort {
-                                    Text(desc)
-                                        .font(.caption)
-                                        .foregroundStyle(AppTheme.inkSecondary)
-                                }
-                            } else {
-                                Text("This title is earned via a special event, seasonal reward, or legacy milestone.")
-                                    .font(.caption)
-                                    .foregroundStyle(AppTheme.inkSecondary)
-                            }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        VStack(alignment: .trailing, spacing: 6) {
-                            Text(String(format: "%.0f%%", title.progress * 100))
-                                .font(.system(size: 28, weight: .black, design: .monospaced))
-                                .foregroundStyle(title.isUnlocked ? modeAccent : AppTheme.inkPrimary)
-                            if title.targetValue > 0 {
-                                Text("\(Int(title.currentValue)) / \(Int(title.targetValue))")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkSecondary)
-                            }
-                            if !feedingIds.isEmpty {
-                                Button(isPinnedTarget ? "UNPIN TARGET" : "★ PIN AS TARGET") {
-                                    if isPinnedTarget {
-                                        appState.clearTargetTitle()
-                                    } else {
-                                        appState.pinTargetTitle(itemId: title.itemId, name: title.name, feedingChallengeIds: feedingIds)
-                                    }
-                                }
-                                .buttonStyle(EditorialPrimaryButtonStyle(
-                                    accent: isPinnedTarget ? AppTheme.surfaceHover : modeAccent,
-                                    foreground: isPinnedTarget ? AppTheme.inkPrimary : AppTheme.canvas
-                                ))
-                            }
-                        }
-                    }
-
-                    // Progress Bar
-                    GeometryReader { barGeo in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(AppTheme.hairline)
-                            Rectangle()
-                                .fill(title.isUnlocked ? modeAccent : AppTheme.inkPrimary)
-                                .frame(width: barGeo.size.width * title.progress)
-                        }
-                    }
-                    .frame(height: 4)
-
-                    // Fastest Path Highlight for Locked Capstone Titles
-                    if !title.isUnlocked, !childChallenges.isEmpty {
-                        let fastest = childChallenges
-                            .filter { $0.progressFraction < 1.0 }
-                            .sorted { $0.progressFraction > $1.progressFraction }
-                            .prefix(3)
-                        if !fastest.isEmpty {
-                            HStack(spacing: 6) {
-                                EditorialLabel("FASTEST PATH:", color: modeAccent)
-                                ForEach(Array(fastest)) { ch in
-                                    EditorialTag("\(ch.name) (\(Int(ch.progressFraction * 100))%)", color: AppTheme.inkPrimary)
-                                }
-                            }
-                            .padding(.top, 4)
-                        }
-                    }
-                }
-                .padding(18)
-                .background(AppTheme.panel)
-
-                Rectangle().fill(AppTheme.hairline).frame(height: 1)
-
-                // Capstone Sub-Challenges Section (e.g. ARAM God -> all feeding ARAM challenges)
-                if !childChallenges.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            EditorialLabel("REQUIRED SUB-CHALLENGES (\(childChallenges.count))", color: modeAccent)
-                            Spacer()
-                        }
-
-                        VStack(spacing: 0) {
-                            ForEach(childChallenges) { child in
-                                let isInspected = inspectedChallenge?.id == child.id
-                                let eligibleCount = child.eligibleChampions(from: appState.staticData.allChampionsSorted).count
-                                let doneCount = child.completedChampionSet.count
-
-                                Button {
-                                    if child.isChampionTracked {
-                                        inspectedTitleSubChallengeId = child.id
-                                    }
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Rectangle()
-                                            .fill(isInspected ? modeAccent : Color.clear)
-                                            .frame(width: 3, height: 34)
-
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 6) {
-                                                Text(child.name)
-                                                    .font(.system(size: 12, weight: .bold))
-                                                    .foregroundStyle(AppTheme.inkPrimary)
-                                                if child.isChampionTracked {
-                                                    EditorialTag("CHAMPS \(doneCount)/\(eligibleCount)", color: modeAccent)
-                                                }
-                                            }
-                                            if let short = child.descriptionShort ?? child.description {
-                                                Text(short)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(AppTheme.inkSecondary)
-                                                    .lineLimit(1)
-                                            }
-                                            GeometryReader { barGeo in
-                                                ZStack(alignment: .leading) {
-                                                    Rectangle().fill(AppTheme.hairline)
-                                                    Rectangle()
-                                                        .fill(modeAccent)
-                                                        .frame(width: barGeo.size.width * child.progressFraction)
-                                                }
-                                            }
-                                            .frame(height: 2)
-                                        }
-
-                                        Spacer(minLength: 8)
-
-                                        VStack(alignment: .trailing, spacing: 2) {
-                                            if let lvl = child.currentLevel, lvl != "NONE" {
-                                                Text(lvl)
-                                                    .font(.system(size: 9, weight: .black, design: .monospaced))
-                                                    .foregroundStyle(modeAccent)
-                                            }
-                                            Text("\(Int(child.currentValue ?? 0)) / \(Int(child.nextThreshold ?? child.currentThreshold ?? 0))")
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundStyle(AppTheme.inkSecondary)
-                                        }
-                                    }
-                                    .padding(.vertical, 8)
-                                    .padding(.trailing, 8)
-                                    .background(isInspected ? AppTheme.surface : Color.clear)
-                                    .overlay(Rectangle().fill(AppTheme.hairline).frame(height: 1), alignment: .bottom)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(18)
-
-                    Rectangle().fill(AppTheme.hairline).frame(height: 1)
-                }
-
-                // Inline Champion Completion Grid for Champion-Specific Required Challenge
-                if let champChallenge = inspectedChallenge, champChallenge.isChampionTracked {
-                    let completedSet = champChallenge.completedChampionSet
-                    let eligibleRoster = champChallenge.eligibleChampions(from: appState.staticData.allChampionsSorted)
-                    let displayedChamps = eligibleRoster.filter { champ in
-                        let isDone = completedSet.contains(champ.id)
-                        switch completionFilter {
-                        case .all: return true
-                        case .missing: return !isDone
-                        case .completed: return isDone
-                        }
-                    }
-                    let doneInPool = eligibleRoster.filter { completedSet.contains($0.id) }.count
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                EditorialLabel("CHAMPION PROGRESS · \(champChallenge.name)", color: modeAccent)
-                                Text("\(doneInPool) / \(eligibleRoster.count) ELIGIBLE CHAMPIONS COMPLETED")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(AppTheme.inkSecondary)
-                            }
-                            Spacer()
-                            completionFilterStrip
-                        }
-
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 68, maximum: 90), spacing: 10)], spacing: 12) {
-                            ForEach(displayedChamps) { champ in
-                                let isDone = completedSet.contains(champ.id)
-                                VStack(spacing: 5) {
-                                    ZStack(alignment: .bottomTrailing) {
-                                        ChampionAvatarView(
-                                            champion: champ,
-                                            size: 56,
-                                            borderColor: isDone ? modeAccent : AppTheme.hairline,
-                                            monochrome: !isDone
-                                        )
-                                        if isDone {
-                                            Text("✓")
-                                                .font(.system(size: 10, weight: .black, design: .monospaced))
-                                                .foregroundStyle(AppTheme.canvas)
-                                                .padding(.horizontal, 4)
-                                                .padding(.vertical, 1)
-                                                .background(modeAccent)
-                                        }
-                                    }
-                                    Text(champ.name)
-                                        .font(.system(size: 10, weight: isDone ? .bold : .regular))
-                                        .foregroundStyle(isDone ? AppTheme.inkPrimary : AppTheme.inkSecondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-                    .padding(18)
-                }
-            }
-        }
-    }
-
     private func collectChildChallenges(for root: LCUChallenge, from map: [Int64: LCUChallenge]) -> [LCUChallenge] {
         var result: [LCUChallenge] = []
         var visited: Set<Int64> = [root.id]
@@ -1140,40 +556,5 @@ public struct ChallengesView: View {
             if lhs.isChampionTracked != rhs.isChampionTracked { return lhs.isChampionTracked }
             return lhs.progressFraction > rhs.progressFraction
         }
-    }
-
-    private var titleStatusStrip: some View {
-        HStack(spacing: 0) {
-            ForEach(TitleStatusFilter.allCases) { f in
-                let isSelected = titleFilter == f
-                Button {
-                    titleFilter = f
-                } label: {
-                    Text(f.rawValue)
-                        .font(.system(size: 10, weight: .black, design: .monospaced))
-                        .foregroundStyle(isSelected ? AppTheme.canvas : AppTheme.inkSecondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 5)
-                        .background(isSelected ? AppTheme.inkPrimary : AppTheme.surface)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .overlay(Rectangle().strokeBorder(AppTheme.hairlineStrong, lineWidth: 1))
-    }
-
-    private var titleSearchBox: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.caption2)
-                .foregroundStyle(AppTheme.inkMuted)
-            TextField("SEARCH TITLE OR CHALLENGE...", text: $titleSearch)
-                .textFieldStyle(.plain)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(AppTheme.surface)
-        .overlay(Rectangle().strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
 }
