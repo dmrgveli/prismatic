@@ -118,7 +118,7 @@ struct ListRow<Drawer: View>: View {
         return HStack(spacing: 13) {
             if let mark { SkinMark(mark, height: 40) }
             if let place {
-                Text(AppTheme.place(place)).font(AppTheme.title(20)).foregroundStyle(place <= 3 ? AppTheme.accent : AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.5).frame(width: 40, alignment: .trailing)
+                Text(AppTheme.place(place)).font(AppTheme.number(20)).foregroundStyle(place <= 3 ? AppTheme.accent : AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.5).frame(width: 40, alignment: .trailing)
             }
             picture
             VStack(alignment: .leading, spacing: 2) {
@@ -254,7 +254,7 @@ struct RecordCard: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.8)
-                Text(value).font(AppTheme.title(20)).foregroundStyle(color).lineLimit(2).minimumScaleFactor(0.6)
+                Text(value).font(AppTheme.name(20, value)).foregroundStyle(color).lineLimit(2).minimumScaleFactor(0.6)
                 if !note.isEmpty { Text(note).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.75) }
             }
             Spacer(minLength: 0)

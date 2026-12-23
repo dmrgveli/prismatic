@@ -586,7 +586,7 @@ struct AugmentPairCard: View {
                 SkinBadge(url: b?.iconURL, size: 56, color: SkinBadgeColor.fill(b?.rarity))
                 Spacer(minLength: 0)
                 VStack(alignment: .trailing, spacing: 0) {
-                    Text(String(format: "%.0f%%", winRate)).font(AppTheme.title(28)).foregroundStyle(winRate >= 50 ? AppTheme.win : AppTheme.loss)
+                    Text(String(format: "%.0f%%", winRate)).font(AppTheme.number(28)).foregroundStyle(winRate >= 50 ? AppTheme.win : AppTheme.loss)
                     Text(note).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
                 }
                 .lineLimit(1)

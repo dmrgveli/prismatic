@@ -58,6 +58,13 @@ private struct CardHover: ViewModifier {
             case .inGame: content.brightness(on ? 0.07 : 0)
             case .mayhem: content.rotationEffect(.degrees(on ? -0.8 : 0)).scaleEffect(on ? 1.012 : 1)
             case .roster: content.offset(y: on ? -3 : 0)
+            // The scroll sways, the drawing is lit, the soul looks up, the star hops, the wool is pulled.
+            // Lifted off the gold, moved out of register, seen by the lantern, peeled at a corner, warmed by the fire.
+            case .ionia: content.offset(y: on ? -3 : 0).shadow(color: Color(hex: 0x2A1604, alpha: on ? 0.45 : 0), radius: 6, y: 5)
+            case .piltover: content.offset(x: on ? -2 : 0, y: on ? -2 : 0).shadow(color: PiltoverCraft.gold.opacity(on ? 0.9 : 0), radius: 0, x: 3, y: 3)
+            case .shadowIsles: content.brightness(on ? 0.05 : 0).shadow(color: IslesCraft.soul.opacity(on ? 0.55 : 0), radius: 10)
+            case .starGuardian: content.offset(y: on ? -4 : 0).rotationEffect(.degrees(on ? -0.6 : 0)).shadow(color: StarlightCraft.pink.opacity(on ? 0.45 : 0), radius: 8, y: 4)
+            case .freljord: content.offset(y: on ? -2 : 0).brightness(on ? 0.04 : 0).shadow(color: FreljordCraft.ember.opacity(on ? 0.6 : 0), radius: 11)
             }
         }
         .animation(skin.touch, value: isHovered)
@@ -99,6 +106,8 @@ struct SkinMark: View {
                 context.worn(.marker, in: r.insetBy(dx: -4, dy: -4)) { $0.stroke(SkinPath.freehand(r.at(0.6, 0.02), r.at(0.4, 0.98), seed: seed, wobble: 1), fill, 4, cap: .round) }
             case .roster:
                 context.fill(Path(r.insetBy(dx: 0.6, dy: 0)), fill)
+            default:
+                if let realm = skin.realm { RealmMarks.mark(context, r, fill, seed: seed, realm) }
             }
         }
         .frame(width: 8)
@@ -158,6 +167,12 @@ struct PlateEntrance: ViewModifier {
             case .inGame: content.opacity(Double(progress)).scaleEffect(1 - away * 0.03, anchor: isLong ? .top : .center)
             case .mayhem: content.opacity(Double(min(1, progress * 2.4))).scaleEffect(1 + away * (isLong ? 0.04 : 0.16), anchor: isLong ? .top : .center).rotationEffect(.degrees(isLong ? 0 : Double(away) * tilt))
             case .roster: content.opacity(Double(min(1, progress * 1.8))).offset(y: away * 46)
+            // Unfolded, slid in, brought up in the tray, stuck on, let down on its nail.
+            case .ionia: content.opacity(Double(min(1, progress * 2))).scaleEffect(x: 1 - away * (isLong ? 0 : 0.30), y: 1, anchor: .leading).brightness(Double(away) * -0.18)
+            case .piltover: content.opacity(Double(min(1, progress * 2.2))).offset(x: away * -44)
+            case .shadowIsles: content.opacity(Double(min(1, progress * 1.4))).brightness(Double(away) * 0.35).blur(radius: isLong ? 0 : away * 5)
+            case .starGuardian: content.opacity(Double(min(1, progress * 2))).scaleEffect(1 + away * (isLong ? 0.02 : 0.12), anchor: isLong ? .top : .center).rotationEffect(.degrees(isLong ? 0 : Double(away) * tilt * 0.5))
+            case .freljord: content.opacity(Double(min(1, progress * 2.4))).offset(y: away * -46).rotationEffect(.degrees(isLong ? 0 : Double(away) * tilt * 0.3), anchor: .top)
             }
         }
         .onAppear {
@@ -256,6 +271,8 @@ struct SkinSpinner: View {
                 let w = r.width / 5, phase = (t * 0.9 - Double(i) * 0.12).truncatingRemainder(dividingBy: 1), k = CGFloat(max(0.16, sin(max(0, phase) * .pi)))
                 c.fill(Path(CGRect(x: r.minX + CGFloat(i) * w + w * 0.14, y: r.maxY - r.height * k, width: w * 0.72, height: r.height * k)), i == 2 ? RosterCraft.gold : ink)
             }
+        default:
+            if let realm = skin.realm { RealmMarks.spinner(c, r, t, realm) }
         }
     }
 }

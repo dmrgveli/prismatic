@@ -8,6 +8,7 @@ public struct MainShellView: View {
     @State private var showsGuide = false
     @State private var showsSearch = false
     @State private var noticeHeight: CGFloat = 0
+    @AppStorage(ChampionTint.storageKey) private var wearsChampion = true
 
     public init() {}
 
@@ -16,20 +17,22 @@ public struct MainShellView: View {
         let _ = EntranceClock.show("\(skin.rawValue)\(page.rawValue)")
 
         GeometryReader { geo in
-            ZStack {
-                ZStack {
-                    SkinGround(mode: appState.selectedMode)
-                        .id("\(skin.rawValue)\(appState.selectedMode.rawValue)")
-                        .transition(reduceMotion ? .opacity : skin.groundTurn)
-                }
-                .animation(reduceMotion ? .easeOut(duration: 0.15) : skin.turnTiming, value: appState.selectedMode)
-                // In the match screen the world of a hub covers the ground and brings its own weather.
-                if !(skin == .inGame && page.isHub) { SkinAmbience().ignoresSafeArea() }
-                if skin == .inGame { hud(page) } else { sheet(page) }
+            if MatchRest.shared.putsPagesAway {
+                Color(nsColor: NSColor(hex: ThemeState.shared.palette.groundHex))
+            } else {
+                interface(page, geo.size)
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .showsPageDialogs()
-            .environment(\.pageWidth, geo.size.width)
+        }
+        .restsDuringMatches()
+        .task(id: skin) { Soundscape.shared.prepare(skin) }
+        .task { await DayClock.shared.run() }
+        .task(id: "\(appState.archiveStore.matches.first?.championId ?? 0)|\(wearsChampion)|\(appState.staticData.championsById.count)") {
+            guard !appState.staticData.championsById.isEmpty else { return }
+            await ChampionTint.follow(appState.staticData.championsById[appState.archiveStore.matches.first?.championId ?? 0], isOn: wearsChampion)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { _ in
+            let windows = NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }
+            MatchRest.shared.windowChanged(isCovered: !windows.contains { $0.occlusionState.contains(.visible) })
         }
         .environment(\.skinGroundIsPainted, true)
         .environment(\.modeAccent, accent)
@@ -37,7 +40,7 @@ public struct MainShellView: View {
         .environment(\.colorScheme, skin.groundScheme)
         .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(skin.groundScheme)
-        .modifier(HudKeys(isActive: skin == .inGame && !showsGuide && !showsSearch && appState.openedMatch == nil))
+        .modifier(HudKeys(isActive: skin == .inGame && !showsGuide && !showsSearch && appState.openedMatch == nil && appState.finale == nil))
         .background {
             Button("Search") { showsSearch = true }.keyboardShortcut("k", modifiers: .command).hidden()
         }
@@ -55,6 +58,40 @@ public struct MainShellView: View {
                 .environment(\.modeAccent, accent)
         }
     }
+
+    private func interface(_ page: ShellPage, _ size: CGSize) -> some View {
+        let skin = AppTheme.skin
+        return ZStack {
+            ZStack {
+                SkinGround(mode: appState.selectedMode, isNear: showsWorld(page))
+                    .environment(\.realmPlan, skin.realm.map { RealmPlan($0, size) })
+                    .id("\(skin.rawValue)\(appState.selectedMode.rawValue)")
+                    .transition(reduceMotion ? .opacity : skin.groundTurn)
+            }
+            .animation(reduceMotion ? .easeOut(duration: 0.15) : skin.turnTiming, value: appState.selectedMode)
+            StreakLayer(isFront: false).ignoresSafeArea()
+            // In the match screen the world of a hub covers the ground and brings its own weather.
+            if !(skin == .inGame && page.isHub) { SkinAmbience().ignoresSafeArea() }
+            if skin == .inGame { hud(page) } else if let realm = skin.realm { region(realm, page, size) } else { sheet(page) }
+            StreakLayer(isFront: true).ignoresSafeArea()
+        }
+        .frame(width: size.width, height: size.height)
+        .showsPageDialogs()
+        .overlay {
+            // While something else lies in front of the window the end is not told to nobody.
+            if let match = appState.finale, !MatchRest.shared.isActive, !MatchRest.shared.isCovered {
+                MatchFinale(match: match, close: closeFinale) {
+                    closeFinale()
+                    appState.openedMatch = match
+                }
+                .id(match.gameId)
+                .transition(.opacity)
+            }
+        }
+        .environment(\.pageWidth, size.width)
+    }
+
+    private func closeFinale() { withAnimation(.easeInOut(duration: 0.35)) { appState.finale = nil } }
 
     private func closeGuide() {
         hasSeenTutorial = true
@@ -85,6 +122,28 @@ public struct MainShellView: View {
             }
     }
 
+    /// The regions show the whole of their world behind a hub. While champions are being chosen or played, only the camp stays as it is;
+    /// a temple or a town would be in the way of what there is to read.
+    private func showsWorld(_ page: ShellPage) -> Bool {
+        guard page.isHub else { return false }
+        return AppTheme.skin.realm == nil || AppTheme.skin.realm == .freljord || (appState.champSelectSession == nil && appState.liveGameSession == nil)
+    }
+
+    /// A region: its menu lies in the world, and the page takes what is left of the window.
+    private func region(_ realm: Realm, _ page: ShellPage, _ size: CGSize) -> some View {
+        let plan = RealmPlan(realm, size)
+        return ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                notices.zIndex(1).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in withAnimation(AppTheme.skin.arrive) { noticeHeight = height } }
+                stage(page).environment(\.realmPlan, plan.lowered(by: noticeHeight)).environment(\.pageWidth, plan.stage.width)
+            }
+            .padding(plan.insets)
+            RealmShell(plan: plan, showsSearch: $showsSearch, showsGuide: $showsGuide)
+        }
+        .frame(width: size.width, height: size.height)
+        .environment(\.realmPlan, plan)
+    }
+
     private func stage(_ page: ShellPage) -> some View {
         ZStack {
             stageView(for: page)
@@ -96,7 +155,7 @@ public struct MainShellView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(reduceMotion ? .easeOut(duration: 0.15) : AppTheme.skin.turnTiming, value: page)
         // In the match screen pages pass behind the console.
-        .clipShape(Rectangle().inset(by: AppTheme.skin == .inGame ? -200 : 0))
+        .clipShape(Rectangle().inset(by: AppTheme.skin == .inGame ? -200 : (AppTheme.skin.realm != nil && page.isHub ? -2000 : 0)))
     }
 
     @ViewBuilder private func stageView(for page: ShellPage) -> some View {

@@ -16,7 +16,7 @@ struct SkinAmbience: View {
 
     var body: some View {
         if isOn, !isStill, !reduceMotion {
-            AmbienceSurface(skin: AppTheme.skin, mode: app.selectedMode, isRunning: window != .inactive && !isSaving && app.liveGameSession == nil)
+            AmbienceSurface(skin: AppTheme.skin, mode: app.selectedMode, isNear: app.shellPage.isHub, streak: Streak.shown(app), isRunning: window != .inactive && !isSaving && !app.isInActiveGameplay)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
                 .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in isSaving = ProcessInfo.processInfo.isLowPowerModeEnabled }
@@ -27,17 +27,21 @@ struct SkinAmbience: View {
 private struct AmbienceSurface: NSViewRepresentable {
     let skin: AppSkin
     let mode: AppGameMode
+    let isNear: Bool
+    let streak: Int
     let isRunning: Bool
 
     func makeNSView(context: Context) -> AmbienceView { AmbienceView() }
-    func updateNSView(_ view: AmbienceView, context: Context) { view.show(skin, mode, isRunning: isRunning) }
+    func updateNSView(_ view: AmbienceView, context: Context) { view.show(skin, mode, isNear: isNear, streak: streak, isRunning: isRunning) }
 }
 
 @MainActor
 final class AmbienceView: NSView {
-    private struct Scene: Equatable { let skin: AppSkin; let mode: AppGameMode; let size: CGSize }
+    private struct Scene: Equatable { let skin: AppSkin; let mode: AppGameMode; let isNear: Bool; let size: CGSize; let life: CGFloat }
     private let stage = CALayer()
-    private var wanted: (skin: AppSkin, mode: AppGameMode)?
+    private var wanted: (skin: AppSkin, mode: AppGameMode, isNear: Bool, life: CGFloat)?
+    /// How much there is of everything. More while you keep winning, less after a row of losses.
+    private var life: CGFloat = 1
     private var scene: Scene?
     private var isRunning = true
     private var random = SkinRandom(7)
@@ -54,8 +58,9 @@ final class AmbienceView: NSView {
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func show(_ skin: AppSkin, _ mode: AppGameMode, isRunning: Bool) {
-        wanted = (skin, mode)
+    func show(_ skin: AppSkin, _ mode: AppGameMode, isNear: Bool = true, streak: Int = 0, isRunning: Bool) {
+        // Only the regions show less of their world behind a page.
+        wanted = (skin, mode, isNear || skin.realm == nil, Streak.life(streak))
         build()
         guard isRunning != self.isRunning else { return }
         self.isRunning = isRunning
@@ -82,7 +87,7 @@ final class AmbienceView: NSView {
 
     @objc private func build() {
         guard let wanted, bounds.width > 80, bounds.height > 80 else { return }
-        let next = Scene(skin: wanted.skin, mode: wanted.mode, size: bounds.size)
+        let next = Scene(skin: wanted.skin, mode: wanted.mode, isNear: wanted.isNear, size: bounds.size, life: wanted.life)
         guard next != scene else { return }
         scene = next
         CATransaction.begin()
@@ -90,6 +95,7 @@ final class AmbienceView: NSView {
         stage.sublayers?.forEach { $0.removeFromSuperlayer() }
         stage.frame = bounds
         random = SkinRandom(7 + wanted.mode.index)
+        life = wanted.life
         switch wanted.skin {
         case .stainedGlass: sunlight(wanted.mode)
         case .arcana: stars()
@@ -97,6 +103,11 @@ final class AmbienceView: NSView {
         case .inGame: weather(wanted.mode)
         case .mayhem: scribbles(wanted.mode)
         case .roster: outside(wanted.mode)
+        case .ionia: petals(wanted.mode, isNear: wanted.isNear)
+        case .piltover: fairground(wanted.mode, isNear: wanted.isNear)
+        case .shadowIsles: souls(isNear: wanted.isNear)
+        case .starGuardian: glitter(isNear: wanted.isNear)
+        case .freljord: camp(isNear: wanted.isNear)
         }
         CATransaction.commit()
     }
@@ -122,7 +133,7 @@ final class AmbienceView: NSView {
             loop(beam, "opacity", [0.35, 1, 0.55, 0.9, 0.35], over: 17 + Double(i) * 5, from: Double(i) * 4)
             loop(beam, "position.x", [beam.position.x - 26, beam.position.x + 30, beam.position.x - 26], over: 26 + Double(i) * 7)
         }
-        for _ in 0..<Int(max(14, w * h / 18_000)) {
+        for _ in 0..<Int(max(14, w * h / 18_000) * life) {
             let from = CGPoint(x: random.range(0, w), y: random.range(0, h)), side = random.range(2, 6)
             fly(AmbienceArt.speck(0xFFF0C8), side, from: from, to: from + CGPoint(x: random.range(-70, 70), y: random.range(-40, 90)), sway: random.range(6, 22), over: Double(random.range(13, 22)), alpha: 0.75, fades: true)
         }
@@ -131,7 +142,7 @@ final class AmbienceView: NSView {
     // MARK: Arcana
 
     private func stars() {
-        for i in 0..<Int(max(12, w * h / 46_000)) {
+        for i in 0..<Int(max(12, w * h / 46_000) * life) {
             let star = CALayer(), side = random.range(9, 23)
             star.contents = i % 3 == 0 ? AmbienceArt.goldStar : AmbienceArt.paleStar
             star.bounds = CGRect(x: 0, y: 0, width: side, height: side)
@@ -179,7 +190,7 @@ final class AmbienceView: NSView {
         case .aram: snow(tint: 0xDCEBFF, near: 0.75, far: 0.45, size: 1)
         case .summonersRift: fireflies(tint: 0xC8F27A)
         case .arena:
-            for _ in 0..<Int(max(16, w / 26)) {
+            for _ in 0..<Int(max(16, w / 26) * life) {
                 let x = random.range(0, w), rise = random.range(0.35, 0.95) * h, side = random.range(3, 7.5)
                 fly(AmbienceArt.speck(random.pick([0xFF9A3C, 0xFFC04A, 0xFF7A2E])), side, from: CGPoint(x: x, y: h + 12), to: CGPoint(x: x + random.range(-50, 90), y: h - rise), sway: random.range(8, 30), over: Double(rise / random.range(42, 80)), alpha: 1, fades: true)
             }
@@ -189,7 +200,7 @@ final class AmbienceView: NSView {
     /// Near flakes are few, large and quick, far ones many, small and slow.
     private func snow(tint: UInt32, near: CGFloat, far: CGFloat, size: CGFloat) {
         let picture = AmbienceArt.speck(tint)
-        for i in 0..<Int(max(40, w * h / 5_600)) {
+        for i in 0..<Int(max(40, w * h / 5_600) * min(1.35, life)) {
             let isNear = i % 4 == 0, speed = isNear ? random.range(46, 70) : random.range(22, 34)
             let side = (isNear ? random.range(4, 7) : random.range(2, 3.4)) * size, x = random.range(-h * 0.24, w)
             fly(picture, side, from: CGPoint(x: x, y: -14), to: CGPoint(x: x + h * random.range(0.14, 0.30), y: h + 14), sway: random.range(4, isNear ? 20 : 10), over: Double((h + 28) / speed), alpha: isNear ? near : far)
@@ -197,7 +208,7 @@ final class AmbienceView: NSView {
     }
 
     private func fireflies(tint: UInt32) {
-        for _ in 0..<Int(max(10, w * h / 60_000)) {
+        for _ in 0..<Int(max(10, w * h / 60_000) * life) {
             let fly = CALayer(), side = random.range(7, 17), path = CGMutablePath(), home = CGPoint(x: random.range(0, w), y: random.range(h * 0.2, h))
             fly.contents = AmbienceArt.speck()
             fly.bounds = CGRect(x: 0, y: 0, width: side, height: side)
@@ -250,13 +261,98 @@ final class AmbienceView: NSView {
         case .aram: snow(tint: 0xFFFFFF, near: 1, far: 0.9, size: 1.7)
         case .summonersRift, .arena:
             let isRift = mode == .summonersRift, tints: [UInt32] = isRift ? [0xE79AB4, 0xF3C3D1, 0x9DBB7C] : [0xC9A568, 0xB98B4C]
-            for i in 0..<Int(max(12, w / (isRift ? 36 : 30))) {
+            for i in 0..<Int(max(12, w / (isRift ? 36 : 30)) * life) {
                 let side = isRift ? random.range(9, 17) : random.range(4, 8), speed = isRift ? random.range(38, 62) : random.range(60, 110)
                 let from = isRift ? CGPoint(x: random.range(-h * 0.5, w), y: -18) : CGPoint(x: -18, y: random.range(-h * 0.1, h))
                 let to = isRift ? CGPoint(x: from.x + h * random.range(0.35, 0.65), y: h + 18) : CGPoint(x: w + 18, y: from.y + w * random.range(0.02, 0.16))
                 let way = hypot(to.x - from.x, to.y - from.y)
                 fly(AmbienceArt.petal(tints[i % tints.count]), side, from: from, to: to, sway: random.range(10, 34), over: Double(way / speed), alpha: random.range(0.6, 1), turns: random.range(1.5, 4) * (i % 2 == 0 ? 1 : -1))
             }
+        }
+    }
+
+    // MARK: Ionia
+
+    /// Petals from the trees of the temple, and a little gold that comes off the leaf.
+    private func petals(_ mode: AppGameMode, isNear: Bool) {
+        let tints: [UInt32] = [[0xF58CC0, 0xF9BBD9, 0xE8649E], [0xE8622A, 0xF09A3C, 0xC23A1A], [0xF6F2FF, 0xD9CCF0, 0xFFFFFF]][mode.index]
+        for i in 0..<Int(max(8, w / (isNear ? 64 : 120)) * life) {
+            let side = random.range(7, 14), from = CGPoint(x: random.range(-h * 0.7, w * 0.9), y: -18), to = CGPoint(x: from.x + h * random.range(0.55, 1.05), y: h + 18), way = hypot(to.x - from.x, to.y - from.y)
+            fly(AmbienceArt.petal(tints[i % tints.count]), side, from: from, to: to, sway: random.range(16, 48), over: Double(way / random.range(30, 54)), alpha: random.range(0.75, 1), turns: random.range(1.5, 4) * (i % 2 == 0 ? 1 : -1))
+        }
+        for _ in 0..<Int(max(8, w * h / 60_000)) {
+            let p = CGPoint(x: random.range(0, w), y: random.range(0, h * 0.9)), side = random.range(5, 13), star = CALayer(), time = Double(random.range(5, 11))
+            star.contents = AmbienceArt.glint(mode == .arena ? 0xFFFFFF : 0xFFF2C0)
+            star.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            star.position = p
+            star.opacity = 0
+            stage.addSublayer(star)
+            loop(star, "opacity", [0, 0, 0.9, 0, 0], over: time, from: Double(random.range(0, 11)))
+        }
+    }
+
+    // MARK: Piltover
+
+    /// Paper streamers over the fair. The airship is part of the scene.
+    private func fairground(_ mode: AppGameMode, isNear: Bool) {
+        let inks = PiltoverCraft.sets[mode.index], tints = [inks.cream, inks.gold, inks.rust, inks.teal]
+        for i in 0..<Int(max(8, w / (isNear ? 62 : 130)) * life) {
+            let side = random.range(5, 10), x = random.range(-40, w), time = Double((h + 40) / random.range(28, 58))
+            fly(AmbienceArt.scrap(tints[i % 4]), side, from: CGPoint(x: x, y: -14), to: CGPoint(x: x + random.range(-30, 90), y: h + 14), sway: random.range(10, 36), over: time, alpha: 0.95, turns: random.range(2, 6) * (i % 2 == 0 ? 1 : -1))
+        }
+    }
+
+    // MARK: Shadow Isles
+
+    /// Dust in the light of the window, and now and then a soul that has got out of the lantern.
+    private func souls(isNear: Bool) {
+        for _ in 0..<Int(max(16, w * h / 22_000)) {
+            let from = CGPoint(x: random.range(0, w), y: random.range(0, h)), side = random.range(1.6, 4)
+            fly(AmbienceArt.speck(0xE8F4EC), side, from: from, to: from + CGPoint(x: random.range(-60, 60), y: random.range(-70, 40)), sway: random.range(6, 20), over: Double(random.range(14, 26)), alpha: 0.5, fades: true)
+        }
+        for i in 0..<Int(max(4, w / (isNear ? 170 : 320)) * life) {
+            let x = random.range(0, w), side = random.range(13, 27)
+            fly(AmbienceArt.wisp, side, from: CGPoint(x: x, y: h + 20), to: CGPoint(x: x + random.range(-60, 60), y: h * random.range(-0.05, 0.45)), sway: random.range(10, 34), over: Double(random.range(15, 28)), alpha: i % 3 == 0 ? 0.9 : 0.55, fades: true)
+        }
+    }
+
+    // MARK: Star Guardian
+
+    /// Glitter that catches the light on the page.
+    private func glitter(isNear: Bool) {
+        let tints: [UInt32] = [0xF47BAA, 0xF7C93B, 0x74D8BD, 0xA594EC, 0x7FC4F4]
+        for i in 0..<Int(max(12, w * h / (isNear ? 42_000 : 70_000)) * life) {
+            let star = CALayer(), side = random.range(8, 19), time = Double(random.range(4, 9)), start = Double(random.range(0, 9))
+            star.contents = AmbienceArt.glint(tints[i % tints.count])
+            star.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            star.position = CGPoint(x: random.range(0, w), y: random.range(0, h))
+            star.opacity = 0
+            stage.addSublayer(star)
+            loop(star, "opacity", [0, 0, 0.75, 0.2, 0.8, 0, 0], over: time, from: start)
+            loop(star, "transform.scale", [0.2, 0.2, 1, 0.7, 1.1, 0.2, 0.2], over: time, from: start)
+        }
+    }
+
+    // MARK: Freljord
+
+    /// Snow, and while the fire can be seen, sparks that rise from it and light that flickers around it.
+    private func camp(isNear: Bool) {
+        snow(tint: 0xEAF2FF, near: 0.85, far: 0.5, size: 1)
+        guard isNear else { return }
+        let world = RealmWorld(CGSize(width: w, height: h), .freljord), fire = world.at(Campfire.place.x, Campfire.place.y), s = world.scale
+        let glow = CAGradientLayer()
+        glow.type = .radial
+        glow.colors = [NSColor(hex: 0xFF9A3C).withAlphaComponent(0.26).cgColor, NSColor(hex: 0xFF7A2A).withAlphaComponent(0.08).cgColor, NSColor(hex: 0xFF7A2A).withAlphaComponent(0).cgColor]
+        glow.locations = [0, 0.4, 1]
+        glow.startPoint = CGPoint(x: 0.5, y: 0.5)
+        glow.endPoint = CGPoint(x: 1, y: 1)
+        glow.bounds = CGRect(x: 0, y: 0, width: 900 * s, height: 620 * s)
+        glow.position = CGPoint(x: fire.x, y: fire.y - 40 * s)
+        stage.addSublayer(glow)
+        loop(glow, "opacity", [0.7, 1, 0.55, 0.9, 0.6, 1, 0.75, 0.95, 0.7], over: 3.4)
+        for _ in 0..<Int((20 * life).rounded()) {
+            let from = CGPoint(x: fire.x + random.range(-34, 34) * s, y: fire.y - random.range(20, 70) * s), rise = random.range(150, 420) * s
+            fly(AmbienceArt.speck([0xFFC46A, 0xFF9A3C, 0xFFE2A0][Int(random.range(0, 2.99))]), random.range(2.4, 5.6), from: from, to: CGPoint(x: from.x + random.range(-60, 130) * s, y: from.y - rise), sway: random.range(8, 26) * s, over: Double(rise / random.range(46, 90)), alpha: 1, fades: true)
         }
     }
 
@@ -334,6 +430,20 @@ private enum AmbienceArt {
 
     static func glow(_ tint: UInt32) -> CGImage? {
         keep("glow\(tint)") { [draw(48) { c, r in c.fill(Path(ellipseIn: r), with: .radialGradient(Gradient(colors: [Color(hex: tint, alpha: 0.75), Color(hex: tint, alpha: 0)]), center: r.center, startRadius: 0, endRadius: r.width / 2)) }].compactMap { $0 } }.first
+    }
+
+    /// A drop of light that leaves a tail.
+    static var wisp: CGImage? {
+        keep("wisp") { [draw(60) { c, r in IslesCraft.wisp(c, r.at(0.5, 0.66), 7) }].compactMap { $0 } }.first
+    }
+
+    static func glint(_ tint: UInt32) -> CGImage? {
+        keep("glint\(tint)") { [draw(40) { c, r in StarlightCraft.glint(c, r.center, 18, color: Color(hex: tint)) }].compactMap { $0 } }.first
+    }
+
+    /// A bit of coloured paper.
+    static func scrap(_ tint: UInt32) -> CGImage? {
+        keep("scrap\(tint)") { [draw(16) { c, r in c.fill(Path(r.insetBy(dx: 2, dy: 5)), Color(hex: tint)); c.fill(Path(CGRect(x: 2, y: 5, width: 5, height: 6)), .white.opacity(0.35)) }].compactMap { $0 } }.first
     }
 
     static var goldStar: CGImage? { star(0xE9B23C, 4) }

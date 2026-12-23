@@ -65,8 +65,8 @@ struct GlassCraft: SkinCraft {
         case .selected:
             if s.onGround { Self.reveal(c, path, 0.5) }
             c.fill(path, AppTheme.accentFill)
-            c.texture(.glassGold, in: path, bounds: r, opacity: 0.8, seed: s.seed)
-            c.rim(path, Color(hex: 0x7A4300, alpha: 0.5), width: 8, blur: 3)
+            c.texture(AppTheme.isTinted ? .glassPale : .glassGold, in: path, bounds: r, opacity: AppTheme.isTinted ? 0.4 : 0.8, seed: s.seed)
+            c.rim(path, Color(hex: AppTheme.isTinted ? 0x17120C : 0x7A4300, alpha: AppTheme.isTinted ? 0.3 : 0.5), width: 8, blur: 3)
             c.stroke(path, Self.lead, s.onGround ? 2.8 : 2.2, join: .round)
         case .well:
             if s.onGround { Self.reveal(c, path, 0.6) }
@@ -140,7 +140,7 @@ struct GlassCraft: SkinCraft {
         if s.onGround || s.isPrimary { Self.reveal(c, path, 0.5) }
         if s.isPrimary {
             c.fill(path, s.color ?? AppTheme.accentFill)
-            if s.color == nil { c.texture(.glassGold, in: path, bounds: r, opacity: 0.85, seed: s.seed) }
+            if s.color == nil { c.texture(AppTheme.isTinted ? .glassPale : .glassGold, in: path, bounds: r, opacity: AppTheme.isTinted ? 0.4 : 0.85, seed: s.seed) }
             c.rim(path, Color(hex: 0x7A4300, alpha: 0.55), width: 9, blur: 3.5)
         } else if s.onGround {
             c.fill(path, Self.night)

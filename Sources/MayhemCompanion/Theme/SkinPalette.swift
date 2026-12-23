@@ -125,6 +125,11 @@ private extension SkinPalette {
         case .inGame: return inGame(mode)
         case .mayhem: return mayhem
         case .roster: return roster(mode)
+        case .ionia: return ionia(mode)
+        case .piltover: return piltover(mode)
+        case .shadowIsles: return shadowIsles(mode)
+        case .starGuardian: return starGuardian(mode)
+        case .freljord: return freljord(mode)
         }
     }
 

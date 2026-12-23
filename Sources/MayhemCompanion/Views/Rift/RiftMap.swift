@@ -30,7 +30,7 @@ struct RiftMap: View {
                     Button { withAnimation(AppTheme.skin.select) { lane = isOn ? "ALL" : role } } label: {
                         VStack(spacing: 0) {
                             Text(RiftLane.title(role)).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
-                            Text(stat.map { String(format: "%.0f%%", $0.winRate) } ?? "None").font(AppTheme.title(isOn ? 25 : 21)).foregroundStyle(stat.map { $0.winRate >= 50 ? AppTheme.win : AppTheme.loss } ?? AppTheme.inkSecondary)
+                            Text(stat.map { String(format: "%.0f%%", $0.winRate) } ?? "None").font(AppTheme.number(isOn ? 25 : 21)).foregroundStyle(stat.map { $0.winRate >= 50 ? AppTheme.win : AppTheme.loss } ?? AppTheme.inkSecondary)
                             Text(stat.map { $0.games == 1 ? "1 game" : "\($0.games) games" } ?? "not played").font(AppTheme.font(12)).foregroundStyle(AppTheme.inkSecondary)
                         }
                         .lineLimit(1)
@@ -202,6 +202,8 @@ enum RiftArt {
                 c.fill(SkinPath.circle(p, w * 0.035), color)
             }
             for p in towers { c.fill(SkinPath.circle(p, w * 0.017), RosterCraft.navy) }
+        default:
+            if let realm = skin.realm { RealmMaps.rift(c, square, k: k, outer: outer, mid: mid, river: river, blue: blue, red: red, towers: towers, pits: pits, realm) }
         }
     }
 }

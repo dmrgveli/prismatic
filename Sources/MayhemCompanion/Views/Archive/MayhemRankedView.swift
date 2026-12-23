@@ -148,7 +148,7 @@ public struct MayhemRankedView: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
                 Text(rankName(p.rankDisplayTitle)).font(AppTheme.title(52)).foregroundStyle(p.tier.accentColor)
-                Text("\(p.lp.formatted()) LP").font(AppTheme.title(25)).foregroundStyle(AppTheme.inkPrimary)
+                Text("\(p.lp.formatted()) LP").font(AppTheme.number(25)).foregroundStyle(AppTheme.inkPrimary)
             }
             .lineLimit(1)
             .minimumScaleFactor(0.5)
@@ -237,7 +237,7 @@ public struct MayhemRankedView: View {
                         HStack(alignment: .firstTextBaseline) {
                             Text(Self.sideNames[side.name] ?? AppTheme.sentenceCase(side.name)).font(AppTheme.label(15.5)).foregroundStyle(AppTheme.inkPrimary)
                             Spacer(minLength: 6)
-                            Text(String(format: "%.1f", side.score)).font(AppTheme.title(22)).foregroundStyle(side.name == p.strongestPillarName ? AppTheme.accent : AppTheme.inkPrimary)
+                            Text(String(format: "%.1f", side.score)).font(AppTheme.number(22)).foregroundStyle(side.name == p.strongestPillarName ? AppTheme.accent : AppTheme.inkPrimary)
                         }
                         SkinMeter(min(max(side.score / 10, 0.04), 1), color: side.name == p.focusPillarName ? AppTheme.loss : (side.name == p.strongestPillarName ? AppTheme.accent : AppTheme.info)).frame(height: 10)
                         Text(String(format: "%.1f when you win, %.1f when you lose", won[side.name] ?? side.score, lost[side.name] ?? side.score)).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)

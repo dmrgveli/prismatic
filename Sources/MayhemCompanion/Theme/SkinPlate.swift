@@ -95,6 +95,11 @@ extension AppSkin {
         case .inGame: return HudCraft()
         case .mayhem: return MayhemCraft()
         case .roster: return RosterCraft()
+        case .ionia: return IoniaCraft()
+        case .piltover: return PiltoverCraft()
+        case .shadowIsles: return IslesCraft()
+        case .starGuardian: return StarlightCraft()
+        case .freljord: return FreljordCraft()
         }
     }
 }
@@ -265,13 +270,22 @@ private struct SkinGroundModifier: ViewModifier {
 struct SkinGround: View {
     /// Given while maps change: the ground that leaves must not turn into the one that comes.
     var mode: AppGameMode?
+    /// Whether a hub lies in front of it. The regions show their whole world then.
+    var isNear = false
 
     var body: some View {
         let state = ThemeState.shared
-        let skin = state.skin, craft = skin.craft, mode = mode ?? state.mode
-        Canvas(opaque: true) { context, size in
-            context.fill(Path(CGRect(origin: .zero, size: size)), SkinPalette.of(skin, mode).canvas)
-            craft.ground(context, size, mode)
+        let skin = state.skin, craft = skin.craft, mode = mode ?? state.mode, hour = DayClock.shared.shown
+        ZStack {
+            Canvas(opaque: true) { context, size in
+                context.fill(Path(CGRect(origin: .zero, size: size)), state.palette(mode).canvas)
+                craft.ground(context, size, mode)
+                if skin.realm == nil { Daylight.paint(context, size, skin, mode, hour) }
+            }
+            if let realm = skin.realm {
+                RealmGround(realm: realm, mode: mode, isNear: isNear)
+                if hour != nil { Canvas { context, size in Daylight.paint(context, size, skin, mode, hour) } }
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)

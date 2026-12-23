@@ -27,6 +27,9 @@ extension AppSkin {
         case .inGame: return nil
         case .mayhem: return .xerox
         case .roster: return .paint
+        case .shadowIsles: return .albumen
+        // The other regions cut the champion out instead, see `RealmPortrait`.
+        case .ionia, .piltover, .starGuardian, .freljord: return nil
         }
     }
 
@@ -98,6 +101,8 @@ final class SkinArtStore: @unchecked Sendable {
     }
 
     private func focus(for request: Request) async -> ArtFocus? {
+        // The photographs of the Shadow Isles are cut around the faces that were measured for the regions.
+        if request.treatment == .albumen, let shape = FigureStore.shared.shape(splash: request.url) { return ArtFocus(x: shape.face.x, y: shape.face.y, size: shape.faceSize, confidence: 1) }
         let known = focusLock.withLock { focuses[request.url.absoluteString] }
         if let known { return known.confidence > 0 ? known : nil }
         guard let portrait = request.portrait else { return nil }
@@ -147,6 +152,12 @@ final class SkinArtStore: @unchecked Sendable {
         }
     }
 
+    /// Forgets the pictures in memory. They stay on disk.
+    func letGo() { memory.removeAllObjects() }
+
+    /// During a match only what is on the screen is worth its memory.
+    func holdLittle(_ little: Bool) { memory.totalCostLimit = (little ? 24 : 180) * 1024 * 1024 }
+
     /// Throws the redrawn pictures away. Where the faces are in the splashes stays known.
     func clear() async {
         memory.removeAllObjects()
@@ -156,11 +167,14 @@ final class SkinArtStore: @unchecked Sendable {
         }
     }
 
-    /// All six themes together can fill several hundred megabytes. Above 400 the pictures nobody has looked at for the longest time go.
+    /// All themes together can fill several hundred megabytes. Above 400 the pictures nobody has looked at for the longest time go,
+    /// and what an older version of the app has drawn goes at once: nobody can read it any more.
     func trim(most: Int64 = 400 << 20, keep: Int64 = 280 << 20) {
         queue.async(qos: .utility) { [folder] in
             let keys: Set<URLResourceKey> = [.fileSizeKey, .contentAccessDateKey]
             guard let folder, let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)) else { return }
+            for old in (try? FileManager.default.contentsOfDirectory(at: folder.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+            where old.lastPathComponent != folder.lastPathComponent && old.lastPathComponent.range(of: "^v[0-9]+$", options: .regularExpression) != nil { try? FileManager.default.removeItem(at: old) }
             var list = files.filter { $0.pathExtension != "json" }.compactMap { file -> (url: URL, size: Int64, seen: Date)? in
                 guard let values = try? file.resourceValues(forKeys: keys) else { return nil }
                 return (file, Int64(values.fileSize ?? 0), values.contentAccessDate ?? .distantPast)
@@ -206,10 +220,7 @@ final class SkinArtStore: @unchecked Sendable {
 
     private func stored(_ key: String) async -> NSImage? {
         guard let file = file(for: key), FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let picture: CGImage? = await onQueue {
-            CGImageSourceCreateWithURL(file as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) }
-        }
-        return picture.map { remember($0, key) }
+        return await onQueue { InkEngine.open(file) }.map { remember($0, key) }
     }
 
     private func file(for key: String) -> URL? {
@@ -223,7 +234,7 @@ final class SkinArtStore: @unchecked Sendable {
 }
 
 /// Lets a few pictures through at a time, so a page full of champions does not take every core.
-private actor ArtGate {
+actor ArtGate {
     private var free: Int
     private var waiting: [CheckedContinuation<Void, Never>] = []
     init(width: Int) { free = width }
@@ -250,12 +261,17 @@ final class ArtLedger {
     private var splashes: Set<SkinArtStore.Request> = []
     private var icons: Set<Icon> = []
     private var plain: Set<URL> = []
+    private var figures: Set<FigureStore.Request> = []
+    private var made: [String: @Sendable () async -> Void] = [:]
 
-    var isEmpty: Bool { splashes.isEmpty && icons.isEmpty && plain.isEmpty }
+    var isEmpty: Bool { splashes.isEmpty && icons.isEmpty && plain.isEmpty && figures.isEmpty && made.isEmpty }
 
     func note(_ request: SkinArtStore.Request) { splashes.insert(request) }
     func note(_ url: URL, _ treatment: InkTreatment, _ tint: UInt32?) { icons.insert(Icon(url: url, treatment: treatment, tint: tint)) }
     func note(_ url: URL) { plain.insert(url) }
+    func note(_ figure: FigureStore.Request) { figures.insert(figure) }
+    /// Something that is put together from several pictures.
+    func note(_ key: String, _ make: @escaping @Sendable () async -> Void) { made[key] = make }
 
     /// Runs the drawing and collects what it asked for in vain.
     static func watch<Result>(_ work: () -> Result) -> (Result, ArtLedger) {
@@ -267,11 +283,13 @@ final class ArtLedger {
 
     /// Fetches everything that was noted.
     func fetch() async {
-        let splashes = splashes, icons = icons, plain = plain
+        let splashes = splashes, icons = icons, plain = plain, figures = figures, made = made.map(\.value)
         await withTaskGroup(of: Void.self) { group in
             for request in splashes { group.addTask { _ = await SkinArtStore.shared.picture(request) } }
             for icon in icons { group.addTask { _ = await SkinArtStore.shared.icon(icon.url, icon.treatment, tint: icon.tint) } }
             for url in plain { group.addTask { _ = await RemoteImageMemoryCache.shared.loadImage(from: url) } }
+            for figure in figures { group.addTask { _ = await FigureStore.shared.picture(figure) } }
+            for make in made { group.addTask { await make() } }
         }
     }
 }
@@ -298,8 +316,12 @@ struct SkinArt: View {
     }
 
     var body: some View {
+        if let realm = AppTheme.skin.realm, realm != .isles, !isPlain, url == nil, framing != .scene { RealmPortrait(champion: champion, framing: framing, realm: realm) } else { picture }
+    }
+
+    private var picture: some View {
         let treatment = isPlain ? nil : AppTheme.skin.treatment
-        GeometryReader { geo in
+        return GeometryReader { geo in
             let request = request(geo.size, treatment)
             let image = request.flatMap { SkinArtStore.shared.cached($0) } ?? shown?.image
             let _ = image == nil ? request.map { ArtLedger.current?.note($0) } : nil
@@ -329,10 +351,12 @@ struct SkinArt: View {
 struct SkinIconArt: View {
     let url: URL?
     var tint: UInt32?
+    /// Another technique than the skin's own.
+    var drawn: InkTreatment?
     @State private var shown: (url: URL, treatment: InkTreatment, tint: UInt32?, image: NSImage)?
 
     var body: some View {
-        let treatment = AppTheme.skin.iconTreatment
+        let treatment = drawn ?? AppTheme.skin.iconTreatment
         ZStack {
             if let url, let treatment {
                 if let image = SkinArtStore.shared.cachedIcon(url, treatment, tint: tint) ?? (shown?.url == url && shown?.treatment == treatment && shown?.tint == tint ? shown?.image : nil) {

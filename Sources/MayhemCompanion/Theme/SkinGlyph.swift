@@ -165,6 +165,7 @@ struct SkinGlyph: View {
         case .inGame: (weight, cap, join) = (3.0, .butt, .miter)
         case .mayhem: (weight, cap, join) = (3.2, .round, .round)
         case .roster: (weight, cap, join) = (2.8, .butt, .miter)
+        default: (weight, cap, join) = skin.realm.map(RealmMarks.pen) ?? (2.8, .round, .round)
         }
         let style = StrokeStyle(lineWidth: max(1.1, weight * k), lineCap: cap, lineJoin: join)
         var random = SkinRandom(kind.rawValue.count * 7 + 3)

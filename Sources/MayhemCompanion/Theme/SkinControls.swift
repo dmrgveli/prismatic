@@ -87,7 +87,7 @@ public struct PrismMark: View {
                 case .stainedGlass: context.stroke(path, GlassCraft.lead, w * 0.09, join: .round)
                 case .arcana: context.stroke(path, ArcanaCraft.ink, w * 0.07, join: .round)
                 case .mayhem: context.stroke(path, MayhemCraft.ink, w * 0.08, join: .round)
-                default: break
+                default: if let realm = skin.realm { RealmMarks.facet(context, path, w, realm) }
                 }
             }
             switch skin {
@@ -142,7 +142,7 @@ private struct SkinTabModifier: ViewModifier {
             .environment(\.skinDepth, depth + 1)
             .background {
                 if isSelected {
-                    let slides = skin == .arcana || skin == .inGame || skin == .roster
+                    let slides = skin == .arcana || skin == .inGame || skin == .roster || skin.realm != nil
                     if let namespace, slides {
                         SkinTabMaterial(onGround: depth == 0).matchedGeometryEffect(id: id, in: namespace)
                     } else {
@@ -162,9 +162,9 @@ extension View {
     /// What a row of tabs lies on. Cards, tape and the loading screen need nothing; glass, paper and the console do.
     @ViewBuilder func skinTabStrip() -> some View {
         switch AppTheme.skin {
-        case .stainedGlass, .inGame: skinPlate(AppTheme.surface, clips: false)
+        case .stainedGlass, .inGame, .piltover, .starGuardian, .freljord: skinPlate(AppTheme.surface, clips: false)
         case .bountyBoard: modifier(PaperStrip())
-        case .arcana, .mayhem, .roster: self
+        case .arcana, .mayhem, .roster, .ionia, .shadowIsles: self
         }
     }
 }
@@ -231,6 +231,9 @@ struct SkinTabLabel: View {
                     case .arcana, .stainedGlass: Rectangle().fill(AppTheme.accent.opacity(0.8)).frame(height: 1).offset(y: 3)
                     case .bountyBoard: Rectangle().fill(AppTheme.inkPrimary).frame(height: 1.2).offset(y: 2)
                     case .inGame: EmptyView()
+                    case .ionia, .freljord: SkinRule(.strong, color: AppTheme.accent.opacity(0.6)).offset(y: 4)
+                    case .piltover, .shadowIsles: Rectangle().fill(AppTheme.accent.opacity(0.8)).frame(height: 1).offset(y: 3)
+                    case .starGuardian: Capsule().fill(StarlightCraft.pink).frame(height: 2.4).offset(y: 3)
                     }
                 }
             }
@@ -322,6 +325,12 @@ struct TouchMotion: ViewModifier {
             case .inGame: content.scaleEffect(isPressed ? 0.94 : 1)
             case .mayhem: content.rotationEffect(.degrees(isPressed ? 2.5 : (isHovered ? -2 : 0))).scaleEffect(isPressed ? 0.95 : (isHovered ? 1.04 : 1))
             case .roster: content.offset(y: isPressed ? 1 : 0)
+            // A seal is pressed, a print goes into register, a lamp flickers, a sticker bounces, a board swings on its nail.
+            case .ionia: content.scaleEffect(isPressed ? 0.95 : 1).rotationEffect(.degrees(isPressed ? -1 : 0))
+            case .piltover: content.offset(x: isPressed ? 1.6 : 0, y: isPressed ? 1.6 : 0)
+            case .shadowIsles: content.brightness(isPressed ? 0.12 : (isHovered ? 0.05 : 0))
+            case .starGuardian: content.scaleEffect(isPressed ? 0.92 : (isHovered ? 1.05 : 1))
+            case .freljord: content.offset(y: isPressed ? 1.5 : 0).rotationEffect(.degrees(isHovered && !isPressed ? -1.2 : 0), anchor: .top)
             }
         }
     }
@@ -385,6 +394,7 @@ public struct ChampionAvatarView: View {
             case .inGame: slot
             case .mayhem: scrap(lost: lost)
             case .roster: seat
+            default: if let realm = AppTheme.skin.realm { RealmAvatar(champion: champion, size: size, edge: edge, isLost: lost, seed: seed, realm: realm) }
             }
         }
         .frame(width: size, height: size)
@@ -543,6 +553,8 @@ struct SkinBadge: View {
             case .roster:
                 Circle().fill(RosterCraft.navy)
                 art.padding(size * 0.10).clipShape(Circle())
+            default:
+                if let realm = skin.realm { RealmBadge(size: size, color: color, isLineArt: isLineArt, realm: realm, art: art) }
             }
         }
         .frame(width: size, height: size)
@@ -590,6 +602,8 @@ struct SkinHeading: View {
                 .overlay(alignment: .bottom) { SkinRule(.strong) }
         case .roster:
             Text(text).font(AppTheme.label(size + 0.5)).foregroundStyle(AppTheme.inkPrimary)
+        default:
+            if let realm = AppTheme.skin.realm { RealmHeading(text: text, size: size, hasSign: hasStar, realm: realm) }
         }
     }
 }
@@ -734,6 +748,10 @@ struct SkinPortrait: View {
                 }
                 SkinArt(champion: champion, framing: framing).padding(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
             }
+        case .ionia:
+            SkinArt(champion: champion, framing: framing).padding(EdgeInsets(top: 12, leading: 4, bottom: 6, trailing: 10))
+        case .piltover, .shadowIsles, .starGuardian, .freljord:
+            SkinArt(champion: champion, framing: framing).cardEdge().padding(EdgeInsets(top: 15, leading: 0, bottom: 14, trailing: 15))
         }
     }
 

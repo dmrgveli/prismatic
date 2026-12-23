@@ -89,6 +89,16 @@ struct HubFacts {
     var hours = 0
     var averages = (kills: 0.0, deaths: 0.0, assists: 0.0)
 
+    /// How many games in a row went the same way: above nought won, below nought lost.
+    var streak: Int { Self.streak(recent.map(\.win)) }
+
+    /// Newest first.
+    static func streak(_ results: [Bool]) -> Int {
+        guard let first = results.first else { return 0 }
+        let length = results.prefix { $0 == first }.count
+        return first ? length : -length
+    }
+
     var next: Pick? { picks.first }
     var recentWins: Int { recent.filter(\.win).count }
     var recentLosses: Int { recent.count - recentWins }
@@ -142,7 +152,7 @@ final class HubFactsStore {
         let solo = app.localRankedStats?.soloDuo
         let day = Int(Calendar.current.startOfDay(for: .now).timeIntervalSinceReferenceDate)
         // The facts carry colours, so every skin has its own.
-        let key = "\(AppTheme.skin.rawValue)|\(mode.rawValue)|\(app.archiveStore.revision)|\(app.isInspectingOtherPlayer)|\(all.count)|\(all.first?.gameId ?? 0)|\(all.last?.gameId ?? 0)|\(app.favoriteChampionOrder)|\(app.staticData.championsById.count)|\(app.staticData.augmentsById.count)|\(app.opggAramById.count)|\(solo?.leaguePoints ?? -1)\(solo?.tier ?? "")|\(day)"
+        let key = "\(AppTheme.skin.rawValue)\(ThemeState.shared.shownTint ?? 0)|\(mode.rawValue)|\(app.archiveStore.revision)|\(app.isInspectingOtherPlayer)|\(all.count)|\(all.first?.gameId ?? 0)|\(all.last?.gameId ?? 0)|\(app.favoriteChampionOrder)|\(app.staticData.championsById.count)|\(app.staticData.augmentsById.count)|\(app.opggAramById.count)|\(solo?.leaguePoints ?? -1)\(solo?.tier ?? "")|\(day)"
         if let hit = known[key] { return hit }
         let facts = make(app, mode, all)
         if known.count > 20 { known.removeAll() }

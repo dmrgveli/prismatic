@@ -435,6 +435,7 @@ struct HudTopStrip: View {
             HStack(spacing: 13) {
                 Color.clear.frame(width: 64, height: 1)
                 Wordmark(size: 18)
+                StreakBadge()
                 // The clock of champ select hangs down next to it.
                 ClientButton(isWide: app.champSelectSession == nil || pageWidth > 860, showsGuide: $showsGuide)
             }

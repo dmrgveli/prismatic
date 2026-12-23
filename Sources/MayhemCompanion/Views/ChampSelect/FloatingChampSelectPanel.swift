@@ -37,7 +37,12 @@ public final class FloatingChampSelectController {
         self.panel = panel
     }
 
-    public func hide() { panel?.orderOut(nil) }
+    /// The window is built again the next time. Its pictures would otherwise stay in memory during the match.
+    public func hide() {
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
+    }
 
     public func toggle(appState: AppState) { isVisible ? hide() : show(appState: appState) }
 }

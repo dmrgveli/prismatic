@@ -86,6 +86,8 @@ public struct PrismaticCommandPaletteView: View {
     /// Names that begin with what was typed come first.
     private func rank(_ name: String, _ wanted: String) -> Int { name.lowercased().hasPrefix(wanted.lowercased()) ? 0 : 1 }
 
+    private static var nextVolume: Soundscape.Volume { Soundscape.Volume(rawValue: (Soundscape.shared.volume.rawValue + 1) % Soundscape.Volume.allCases.count) ?? .normal }
+
     private var commands: [Hit] {
         var out: [Hit] = []
         if app.isInspectingOtherPlayer { out.append(Hit(id: "back", face: .glyph(.house), title: "Back to your own pages", note: "Stop looking at another player") { app.exitPlayerInspection() }) }
@@ -116,6 +118,9 @@ public struct PrismaticCommandPaletteView: View {
             Hit(id: "do-fetch", face: .glyph(.refresh), title: "Fetch new matches", note: "Reads your match history from the client", also: "sync history") { Task { await app.syncHistoryFromClient() } },
             Hit(id: "do-mini", face: .glyph(.window), title: "Mini panel", note: "A small window above the client", state: FloatingChampSelectController.shared.isVisible ? "On" : "Off", also: "floating hud") { app.toggleFloatingChampSelect() },
             Hit(id: "do-notch", face: .glyph(.monitor), title: "Notch island", note: "Accept and swap from the top of the screen", state: app.notchDynamicIslandEnabled ? "On" : "Off", also: "dynamic island") { app.notchDynamicIslandEnabled.toggle() },
+            Hit(id: "do-rest", face: .glyph(.moon), title: "Rest during a match", note: "Leaves memory and processor to the game", state: MatchRest.shared.isEnabled ? "On" : "Off", also: "performance cpu ram memory animations effects") { MatchRest.shared.isEnabled.toggle() },
+            Hit(id: "do-sound", face: .glyph(.bell), title: "Sounds", note: "Next: \(Self.nextVolume.title.lowercased())", state: Soundscape.shared.volume.title, also: "volume mute audio") { Soundscape.shared.volume = Self.nextVolume; Soundscape.shared.play(.bench) },
+            Hit(id: "do-day", face: .glyph(.moon), title: "Time of day", note: "The light of the theme follows the clock", state: DayClock.shared.isOn ? "On" : "Off", also: "daylight night sun") { DayClock.shared.isOn.toggle() },
             Hit(id: "do-offline", face: .glyph(.moon), title: "Appear offline", note: "Your friends see you as offline", state: app.appearOfflineEnabled ? "On" : "Off", also: "online chat") { Task { await app.setAppearOffline(!app.appearOfflineEnabled) } },
             Hit(id: "do-restart", face: .glyph(.bolt), title: "Restart the client's windows", note: "Helps when the client hangs. You stay signed in.", also: "ux fix frozen") { Task { await app.restartClientUX() } }
         ]

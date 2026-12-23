@@ -70,6 +70,7 @@ enum Launch {
     static func main() {
         InterfaceLocale.apply()
         SkinMasks.prepare()
+        if let realm = AppSkin.stored.realm { RealmAssets.warm(realm, .aram) }
         MayhemCompanionApp.main()
     }
 }

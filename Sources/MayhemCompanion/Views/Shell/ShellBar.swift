@@ -94,6 +94,7 @@ struct ShellBar: View {
         HStack(spacing: 0) {
             Color.clear.frame(width: 78, height: 1)
             Wordmark(showsName: room == .wide || room == .full)
+            if room != .tight { StreakBadge().padding(.leading, 10) }
             Spacer(minLength: room == .tight ? 8 : 14)
             strip(room)
             Spacer(minLength: room == .tight ? 8 : 14)
@@ -206,11 +207,14 @@ private struct ShellTab: View {
         case .inGame: return isSelected ? AppTheme.accent : AppTheme.inkPrimary
         case .mayhem: return isSelected || isMap ? MayhemCraft.ink : MayhemCraft.white
         case .roster: return isSelected ? (isMap ? Color(hex: 0xFBF7EC) : AppTheme.inkPrimary) : (isHovered ? AppTheme.inkPrimary : AppTheme.inkSecondary)
+        case .ionia: return isSelected ? (isMap ? Color(hex: 0xFFF7F0) : AppTheme.accent) : (isHovered ? AppTheme.accent : AppTheme.inkPrimary)
+        case .piltover, .starGuardian: return isSelected ? (isMap ? .white : AppTheme.accent) : (isHovered ? AppTheme.accent : AppTheme.inkPrimary)
+        case .shadowIsles, .freljord: return isSelected ? (isMap ? AppTheme.onAccent : AppTheme.accent) : (isHovered ? AppTheme.accent : AppTheme.inkPrimary)
         }
     }
 
     @ViewBuilder private func ground(_ skin: AppSkin) -> some View {
-        let slides = skin == .arcana || skin == .roster
+        let slides = skin == .arcana || skin == .roster || skin.realm != nil
         if isSelected, slides {
             canvas(skin).matchedGeometryEffect(id: "ground", in: namespace)
         } else if isSelected || isHovered || (skin == .mayhem && mode == nil) {
@@ -239,7 +243,7 @@ private struct ShellTab: View {
             case .bountyBoard:
                 let block = r.insetBy(dx: 1, dy: 2)
                 if on {
-                    let paint = isMap ? BountyCraft.red : BountyCraft.ink
+                    let paint = isMap ? (AppTheme.isTinted ? AppTheme.accentFill : BountyCraft.red) : BountyCraft.ink
                     context.worn(.stamp, in: block) { $0.fill(SkinPath.torn(block, seed: seed, rough: 0.6, step: 6), paint) }
                     context.fill(Path(block.insetBy(dx: 1, dy: 1)), paint.opacity(0.86))
                 } else {
@@ -249,7 +253,7 @@ private struct ShellTab: View {
                 break
             case .mayhem:
                 if on {
-                    MayhemCraft.tape(context, r.insetBy(dx: 1, dy: 1), isMap ? MayhemCraft.yellow : MayhemCraft.pink, seed: seed)
+                    MayhemCraft.tape(context, r.insetBy(dx: 1, dy: 1), isMap ? (AppTheme.isTinted ? AppTheme.accentFill : MayhemCraft.yellow) : MayhemCraft.pink, seed: seed)
                 } else if isMap {
                     context.stroke(SkinPath.freehand(r.at(0.12, 0.92), r.at(0.88, 0.90), seed: seed, wobble: 1.2), MayhemCraft.pink, 2.4, cap: .round)
                 } else {
@@ -261,6 +265,8 @@ private struct ShellTab: View {
                 } else {
                     context.fill(Path(CGRect(x: r.minX + 9, y: r.maxY - (on ? 4 : 2.4), width: r.width - 18, height: on ? 4 : 1.4)), AppTheme.inkPrimary)
                 }
+            default:
+                if let realm = skin.realm { RealmMarks.shellTab(context, r, isMap: isMap, on: on, seed: seed, realm, craft: skin.craft) }
             }
         }
         .padding(-10)
@@ -357,6 +363,8 @@ struct SkinLamp: View {
             case .roster:
                 context.stroke(Path(r.insetBy(dx: 0.8, dy: 0.8)), AppTheme.inkPrimary, 1.6)
                 if isOn { context.fill(Path(r.insetBy(dx: 1.6, dy: 1.6)), AppTheme.fill(color)) }
+            default:
+                if let realm = skin.realm { RealmMarks.lamp(context, r, isOn: isOn, color: color, realm) }
             }
         }
         .frame(width: size + 2, height: size + 2)
