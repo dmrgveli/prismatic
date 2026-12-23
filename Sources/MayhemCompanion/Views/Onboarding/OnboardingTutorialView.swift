@@ -78,7 +78,7 @@ public struct OnboardingTutorialView: View {
             HStack(alignment: .top, spacing: 26) {
                 ForEach(Array(faces.enumerated()), id: \.offset) { i, face in
                     VStack(spacing: 12) {
-                        ChampCard(champion: known[face.1], top: face.0.displayName, name: face.0.tabTitle, isLit: app.selectedMode == face.0, seed: i + 2) { app.open(face.0) }
+                        ChampCard(champion: known[face.1], top: face.0.displayName == face.0.tabTitle ? "" : face.0.displayName, name: face.0.tabTitle, isLit: app.selectedMode == face.0, seed: i + 2) { app.open(face.0) }
                             .frame(maxWidth: 216)
                         Text(face.2).font(AppTheme.font(15)).foregroundStyle(AppTheme.inkPrimary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     }
@@ -103,7 +103,7 @@ public struct OnboardingTutorialView: View {
             SkinRule()
             SwitchRow("Open the mini panel", note: "A small window above the client with the bench and your best pick.", isOn: $app.autoOpenFloatingChampSelectEnabled)
             SkinRule()
-            SwitchRow("Notch island", note: "Queue timer, accept and swap at the top of the screen. It hides during a match.", isOn: $app.notchDynamicIslandEnabled)
+            SwitchRow("Notch island", note: "Queue timer, accept and swap at the top of the screen. Click the notch to open or close it.", isOn: $app.notchDynamicIslandEnabled)
             SkinRule()
             SwitchRow("Honor a premade", note: "Gives your vote to somebody from your party, never to a stranger.", isOn: $app.autoHonorPremadesEnabled)
             Text("Nothing here touches the game itself. All of it can be changed in Settings.").font(AppTheme.font(14)).foregroundStyle(AppTheme.inkSecondary).padding(.top, 14)

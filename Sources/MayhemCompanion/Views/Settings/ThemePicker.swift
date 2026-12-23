@@ -4,7 +4,7 @@ import SwiftUI
 
 // MARK: - Choosing
 
-/// The six looks. Each one is the real hub with your own matches in it, framed the way that look frames a picture.
+/// The looks. Each one is the real hub with your own matches in it, framed the way that look frames a picture.
 struct ThemePicker: View {
     var minimum: CGFloat = 300
     var spacing: CGFloat = 26
@@ -123,10 +123,13 @@ struct ThemeMiniature: View {
 
     var body: some View {
         let skin = AppTheme.skin, isHud = skin == .inGame, size = Self.size
-        let top = isHud ? HudTopStrip.height : ShellBar.height, bottom = isHud ? HudConsole.height : 0
+        let top = isHud ? HudTopStrip.height : ShellBar.height, bottom = isHud ? HudConsole.height : 0, plan = skin.realm.map { RealmPlan($0, size) }
         ZStack {
-            SkinGround()
-            VStack(spacing: 0) {
+            SkinGround(isNear: true)
+            if let plan {
+                HubStage(facts: facts, room: plan.stage.size).frame(width: plan.stage.width, height: plan.stage.height).padding(plan.insets)
+                RealmShell(plan: plan, showsSearch: .constant(false), showsGuide: .constant(false))
+            } else { VStack(spacing: 0) {
                 Group {
                     if isHud { HudTopStrip(showsGuide: .constant(false)) } else { ShellBar(showsSearch: .constant(false), showsGuide: .constant(false)) }
                 }
@@ -135,8 +138,9 @@ struct ThemeMiniature: View {
                 HubStage(facts: facts, room: CGSize(width: size.width, height: size.height - top - bottom))
                     .frame(width: size.width, height: size.height - top - bottom, alignment: .top)
                 if isHud { HudConsole(showsSearch: .constant(false), isHub: true, abilities: abilities).zIndex(1) }
-            }
+            } }
         }
+        .environment(\.realmPlan, plan)
         .frame(width: size.width, height: size.height)
         .clipped()
         .environment(\.skinGroundIsPainted, true)
@@ -148,7 +152,7 @@ struct ThemeMiniature: View {
     }
 }
 
-/// Draws the app in all six looks, one after the other, and keeps the pictures until there are new matches.
+/// Draws the app in all looks, one after the other, and keeps the pictures until there are new matches.
 @MainActor
 @Observable
 final class ThemePreviews {
@@ -161,6 +165,12 @@ final class ThemePreviews {
         if let folder { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
         return folder
     }()
+
+    /// The pictures are on disk and come back when the page is opened.
+    func letGo() {
+        turn += 1
+        (pictures, drawn) = ([:], [:])
+    }
 
     func refresh(_ app: AppState) async {
         turn += 1

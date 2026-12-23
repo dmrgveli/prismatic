@@ -24,6 +24,7 @@ struct ChampCard: View {
         case .inGame: 0.80
         case .mayhem: 0.645
         case .roster: 0.62
+        default: AppTheme.skin.realm.map(RealmCard.aspect) ?? 0.62
         }
     }
 
@@ -142,6 +143,9 @@ struct ChampCard: View {
                     }
                     .overlay(alignment: .top) { Rectangle().fill(isLit ? RosterCraft.gold : (color == AppTheme.loss ? AppTheme.loss : AppTheme.win)).frame(height: isLit ? 6 : 4) }
                     .overlay { if isLit || isHovered { Rectangle().strokeBorder(RosterCraft.gold, lineWidth: 3) } }
+            default:
+                RealmCard(champion: champion, top: top, name: name, note: note, color: color, isLit: isLit, seed: abs(seed))
+                    .rotationEffect(.degrees(AppTheme.skin == .starGuardian || AppTheme.skin == .ionia ? tilt * 0.5 : 0))
             }
         }
     }
@@ -228,6 +232,12 @@ struct HeroBanner<Content: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     .background { SkinBannerGround(champion: champion, seed: seed) }
                     .environment(\.colorScheme, .dark)
+            default:
+                HStack(spacing: 30) {
+                    RealmFigure(champion: champion, framing: .bust, isLit: true, seed: 4).frame(width: height * (skin == .ionia ? 0.68 : 0.78)).rotationEffect(.degrees(skin == .starGuardian ? -2.5 : 0)).padding(.leading, 8)
+                    words(46)
+                    Spacer(minLength: 0)
+                }
             }
         }
         .frame(height: height + (skin == .mayhem ? 14 : 0))

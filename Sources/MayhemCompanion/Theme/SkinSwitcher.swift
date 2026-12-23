@@ -3,7 +3,8 @@ import QuartzCore
 import SwiftUI
 
 /// Changes the skin of the app. The old interface leaves the way the new skin would take it away: it breaks like a pane, is turned over
-/// card by card, torn off the wall, pushed back by sight, ripped to strips or lowered like the seats of the loading screen.
+/// card by card, torn off the wall, pushed back by sight, ripped to strips, lowered like the seats of the loading screen, painted over,
+/// parted like the doors of a lift, taken by the mist, closed in a star or unravelled.
 @MainActor
 enum SkinSwitcher {
     private static var curtain: SwitchCurtain?
@@ -11,6 +12,9 @@ enum SkinSwitcher {
     static func select(_ skin: AppSkin) {
         let state = ThemeState.shared
         guard skin != state.skin else { return }
+        if let realm = skin.realm { RealmAssets.warm(realm, state.mode) }
+        // Every look introduces itself with the sound it makes when something moves.
+        Soundscape.shared.play(.swap, skin: skin)
         curtain?.close()
         guard let window = NSApp?.windows.first(where: { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) && !$0.isMiniaturized }), let fresh = SwitchCurtain(over: window) else {
             curtain = nil
@@ -42,8 +46,21 @@ final class SwitchCurtain {
     private static let margin: CGFloat = 240
 
     init?(over window: NSWindow) {
-        guard let content = window.contentView, content.bounds.width > 60, let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { return nil }
+        // Drawn without the help of the graphics chip, so it takes as long as it has pixels. Every shadow and every clear grain of dust or snow costs
+        // as much as the whole window: with them it took three seconds and more. Nobody misses them for a moment.
+        guard let content = window.contentView, content.bounds.width > 60 else { return nil }
+        let fine = min(window.backingScaleFactor, 1.4), size = content.bounds.size
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * fine), pixelsHigh: Int(size.height * fine), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        rep.size = size
+        let scenery = Self.scenery(in: content), shadows = content.layer.map(Self.shadows) ?? []
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        scenery.forEach { $0.isHidden = true }
+        shadows.forEach { $0.layer.shadowOpacity = 0 }
         content.cacheDisplay(in: content.bounds, to: rep)
+        shadows.forEach { $0.layer.shadowOpacity = $0.strength }
+        scenery.forEach { $0.isHidden = false }
+        CATransaction.commit()
         // The three buttons of the window are not part of its content.
         if let context = NSGraphicsContext(bitmapImageRep: rep) {
             NSGraphicsContext.saveGraphicsState()
@@ -93,6 +110,15 @@ final class SwitchCurtain {
         CATransaction.flush()
     }
 
+    private static func scenery(in view: NSView) -> [CALayer] {
+        if let air = view as? AmbienceView { return air.layer.map { $0.isHidden ? [] : [$0] } ?? [] }
+        return view.subviews.flatMap(scenery)
+    }
+
+    private static func shadows(in layer: CALayer) -> [(layer: CALayer, strength: Float)] {
+        (layer.shadowOpacity > 0 ? [(layer, layer.shadowOpacity)] : []) + (layer.sublayers ?? []).flatMap(shadows)
+    }
+
     private static let corner: CGFloat = 16
 
     /// For pictures of the movement without a screen.
@@ -121,13 +147,18 @@ final class SwitchCurtain {
         case .inGame: openSight(whole)
         case .mayhem: ripStrips()
         case .roster: lowerSeats()
+        case .ionia: foldUp()
+        case .piltover: closeRays(whole)
+        case .shadowIsles: overexpose(whole)
+        case .starGuardian: turnLeaf(whole)
+        case .freljord: blowAway()
         case nil: if let whole { run(whole, [fade(1, 0, 0, 0.22)], for: 0.22) }
         }
-        if let skin, skin != .inGame { whole?.removeFromSuperlayer() }
+        if let skin, ![.inGame, .piltover, .shadowIsles, .starGuardian].contains(skin) { whole?.removeFromSuperlayer() }
         CATransaction.commit()
     }
 
-    // MARK: The six ways
+    // MARK: The ways
 
     /// The old interface was a pane. It cracks where the pointer is, light falls through, and the pieces come down.
     private func shatter() {
@@ -328,6 +359,84 @@ final class SwitchCurtain {
             root.addSublayer(slot)
             run(seat, [move(seat.position, CGPoint(x: seat.position.x, y: seat.position.y + area.height + 20), start, 0.56, .turn)], for: start + 0.56)
         }
+    }
+
+    /// The screen is folded together: the panels turn against each other and move to the middle.
+    private func foldUp() {
+        let n = 7, w = area.width / CGFloat(n)
+        for i in 0..<n {
+            let box = CGRect(x: area.minX + CGFloat(i) * w, y: area.minY, width: w + 0.6, height: area.height)
+            guard let panel = piece(CGPath(rect: box, transform: nil)) else { continue }
+            let shade = CALayer()
+            shade.frame = panel.bounds
+            shade.backgroundColor = CGColor(gray: 0, alpha: 1)
+            panel.addSublayer(shade)
+            run(shade, [value("opacity", 0, i % 2 == 0 ? 0.75 : 0.25, 0.02, 0.6, .turn)], for: 0.62)
+            let thin = w * 0.10, end = CGPoint(x: area.midX + (CGFloat(i) - CGFloat(n - 1) / 2) * thin, y: panel.position.y)
+            run(panel, [move(panel.position, end, 0.04, 0.60, .turn), value("transform.rotation.y", 0, i % 2 == 0 ? 1.46 : -1.46, 0.04, 0.60, .turn), fade(1, 0, 0.56, 0.20)], for: 0.76)
+        }
+    }
+
+    /// The rays of the poster close, one after the other.
+    private func closeRays(_ whole: CALayer?) {
+        guard let whole else { return }
+        let n = 24, o = CGPoint(x: focus.x - area.minX, y: focus.y - area.minY), far = hypot(area.width, area.height) * 1.1, time = 0.66
+        func open(_ t: CGFloat) -> CGPath {
+            let path = CGMutablePath()
+            for i in 0..<n {
+                let a = (CGFloat(i) + 0.5) * 360 / CGFloat(n), half = (180 / CGFloat(n) + 0.3) * t
+                path.addPath(SkinPath.polyline([o, .dial(o, far, a - half), .dial(o, far, a + half)], closed: true).cgPath)
+            }
+            return path
+        }
+        let mask = CAShapeLayer()
+        mask.frame = CGRect(origin: .zero, size: area.size)
+        mask.path = open(0.001)
+        whole.mask = mask
+        run(mask, [value("path", open(1), open(0.001), 0, time, .turn)], for: time)
+        run(whole, [fade(1, 0, time - 0.06, 0.06)], for: time)
+    }
+
+    /// Somebody opens the door of the darkroom: the picture goes white, then there is nothing on the paper.
+    private func overexpose(_ whole: CALayer?) {
+        guard let whole else { return }
+        let glare = CALayer()
+        glare.frame = area
+        glare.cornerRadius = Self.corner
+        glare.backgroundColor = CGColor(srgbRed: 0.93, green: 1, blue: 0.96, alpha: 1)
+        root.addSublayer(glare)
+        run(whole, [fade(1, 0, 0.20, 0.16)], for: 0.36)
+        run(glare, [values("opacity", [0, 0.96, 0.9, 0], [0, 0.26, 0.42, 1], 0, 0.86)], for: 0.86)
+    }
+
+    /// The page is turned around the spine of the book.
+    private func turnLeaf(_ whole: CALayer?) {
+        guard let whole else { return }
+        whole.anchorPoint = CGPoint(x: 0, y: 0.5)
+        whole.position = CGPoint(x: area.minX, y: area.midY)
+        let back = CALayer()
+        back.frame = whole.bounds
+        back.backgroundColor = CGColor(srgbRed: 0.42, green: 0.36, blue: 0.66, alpha: 1)
+        whole.addSublayer(back)
+        run(back, [value("opacity", 0, 0.45, 0, 0.6, .turn)], for: 0.6)
+        run(whole, [value("transform.rotation.y", 0, -CGFloat.pi * 0.62, 0, 0.70, .turn), fade(1, 0, 0.58, 0.12)], for: 0.70)
+    }
+
+    /// The wind takes it, from the right to the left, in flakes.
+    private func blowAway() {
+        let columns = 16, rows = max(8, Int(area.height / area.width * 16)), w = area.width / CGFloat(columns), h = area.height / CGFloat(rows)
+        for i in 0..<columns {
+            for j in 0..<rows {
+                let box = CGRect(x: area.minX + CGFloat(i) * w, y: area.minY + CGFloat(j) * h, width: w + 0.6, height: h + 0.6)
+                guard let flake = piece(CGPath(rect: box, transform: nil)) else { continue }
+                let start = 0.34 * Double(CGFloat(columns - i) / CGFloat(columns)) + Double(random.range(0, 0.12)), time = 0.44 + Double(random.range(0, 0.18)), p = flake.position
+                run(flake, [
+                    move(p, CGPoint(x: p.x - random.range(180, 460), y: p.y + random.range(-90, 130)), start, time, .fall),
+                    spin("z", random.range(-2.2, 2.2), start, time), value("transform.scale", 1, random.range(0.12, 0.4), start, time, .fall), fade(1, 0, start + time * 0.5, time * 0.5)
+                ], for: start + time)
+            }
+        }
+        light([CGColor(srgbRed: 0.95, green: 0.98, blue: 1, alpha: 0.85), CGColor(srgbRed: 0.70, green: 0.84, blue: 1, alpha: 0.4), CGColor(srgbRed: 0.5, green: 0.7, blue: 1, alpha: 0)], from: 0.55, for: 0.8)
     }
 
     // MARK: Pieces and movements

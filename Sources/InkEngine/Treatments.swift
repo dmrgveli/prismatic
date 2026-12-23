@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// The six ways the app redraws a piece of splash art.
+/// The ways the app redraws a piece of splash art.
 public enum InkTreatment: String, Sendable, CaseIterable {
     /// Leaded glass: flat luminous panes, painted detail, dark lead between them.
     case glass
@@ -13,6 +13,12 @@ public enum InkTreatment: String, Sendable, CaseIterable {
     case xerox
     /// The painting itself, cleaned up for large sizes.
     case paint
+    /// A brown print from a glass plate.
+    case albumen
+    /// Cold and blue, for somebody who has to stay outside.
+    case frost
+    /// Black ink on ivory.
+    case sumi
 
     /// Ink-only treatments keep the sheet underneath visible.
     public var isTransparent: Bool { self == .engraving || self == .xerox }
@@ -37,7 +43,7 @@ public struct InkRequest: Sendable {
 
 public enum InkEngine {
     /// Bump when a treatment changes, so old files on disk are not reused.
-    public static let version = 5
+    public static let version = 7
 
     /// Slow (tens of milliseconds for an icon, up to about a second for a tall window). Call it off the main thread.
     public static func render(_ request: InkRequest, from image: CGImage) -> CGImage? {
@@ -48,6 +54,9 @@ public enum InkEngine {
         case .engraving: return engraving(source, icon: request.isIcon)
         case .xerox: return xerox(source, icon: request.isIcon)
         case .paint: return paint(source)
+        case .albumen: return albumen(source, icon: request.isIcon)
+        case .frost: return frost(source, icon: request.isIcon)
+        case .sumi: return sumi(source, icon: request.isIcon)
         }
     }
 }

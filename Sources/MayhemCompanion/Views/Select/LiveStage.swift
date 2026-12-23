@@ -75,10 +75,11 @@ struct LiveStage: View {
 
     var body: some View {
         Group {
-            switch AppTheme.skin {
+            let skin = AppTheme.skin
+            switch skin {
             case .inGame: field
             case .roster: loadingScreen
-            default: if isWide { wide } else { compact }
+            default: if skin.realm != nil { RealmLive(facts: facts, room: room) } else if isWide { wide } else { compact }
             }
         }
         .modifier(OpeningClock(progress: $opened, animation: .linear(duration: 1.0)))
@@ -396,6 +397,10 @@ struct LivePage<Below: View>: View {
     @Environment(AppState.self) private var app
 
     var body: some View {
+        if AppTheme.skin.realm != nil { RealmPage { LiveStage(facts: LiveFacts.make(app, game), room: $0) } below: { below() } } else { page }
+    }
+
+    private var page: some View {
         GeometryReader { geo in
             ScrollView {
                 VStack(spacing: 0) {

@@ -98,12 +98,18 @@ public final class AppState {
         switch gameflowPhase {
         case .gameStart, .inProgress, .reconnect, .waitingForStats:
             return true
+        case .unknown:
+            // The client is gone. It may have closed itself for the match.
+            return gameWatch.isRunning || liveGameSession != nil
         default:
-            return liveGameSession != nil
+            return gameWatch.isRunning
         }
     }
 
+    private let gameWatch = GameWatch()
+
     public func syncNotchDynamicIslandVisibility() {
+        MatchRest.shared.follow(isPlaying: isInActiveGameplay)
         if notchDynamicIslandEnabled && !isInActiveGameplay {
             NotchDynamicIslandController.shared.show(appState: self)
         } else {
@@ -151,6 +157,9 @@ public final class AppState {
     public var requestedArchiveSubTab: String? = nil
     /// The match shown over the page.
     public var openedMatch: ArchivedMatch? = nil
+    /// The match whose end is being told.
+    public var finale: ArchivedMatch? = nil
+    var lastToldGameId: Int64 = 0
 
     // UI Feedback & Status
     public var isSyncingHistory: Bool = false
@@ -315,6 +324,7 @@ public final class AppState {
         archiveStore.load()
         benchDecisionStore.load()
         loadSquadCacheFromDisk()
+        gameWatch.start { [weak self] in self?.syncNotchDynamicIslandVisibility() }
         syncNotchDynamicIslandVisibility()
         SkinArtStore.shared.trim()
         Task { await refreshOPGGMeta(force: false) }
@@ -845,7 +855,8 @@ public final class AppState {
                 if !self.isConnected {
                     await self.attemptConnect()
                 }
-                try? await Task.sleep(for: .seconds(3))
+                // Looking for the client starts other programs, so it happens less often next to a running game.
+                try? await Task.sleep(for: .seconds(MatchRest.shared.isActive && !self.isConnected ? 15 : 3))
             }
         }
     }
@@ -1079,6 +1090,9 @@ public final class AppState {
         guard oldPhase != newPhase else { return }
         recordBenchDecision(for: newPhase)
 
+        if [.readyCheck, .champSelect, .gameStart, .inProgress].contains(newPhase) { finale = nil }
+        if newPhase == .readyCheck { Soundscape.shared.play(.found) }
+
         switch newPhase {
         case .lobby:
             liveGameSession = nil
@@ -1139,6 +1153,7 @@ public final class AppState {
             if let eog = try? await lcuService.getEOGStatsBlock(),
                let puuid = currentSummoner?.puuid {
                 let effectiveNames = !currentPremades.names.isEmpty ? currentPremades.names : rememberedPremades.names
+                let known = Set(archiveStore.matches.prefix(40).map(\.gameId))
                 await MatchArchiveService.ingestEndOfGame(
                     lcu: lcuService,
                     eog: eog,
@@ -1146,6 +1161,8 @@ public final class AppState {
                     premadeNames: effectiveNames,
                     archiveStore: archiveStore
                 )
+                // A match that was here before has been told before.
+                tellResult(of: archiveStore.matches.first.flatMap { known.contains($0.gameId) ? nil : $0 })
             }
             schedulePostMatchChallengeDeltaPolling()
             await refreshChampionMastery()
@@ -1216,7 +1233,7 @@ public final class AppState {
         if !newFavoriteArrivals.isEmpty {
             alertedBenchFavoritesInSession.formUnion(newFavoriteArrivals)
             if favoriteBenchSoundEnabled {
-                AutomationEngine.playFavoriteBenchAlertSound()
+                if Soundscape.shared.volume == .off { AutomationEngine.playFavoriteBenchAlertSound() } else { Soundscape.shared.play(.bench) }
             }
         }
 
@@ -1255,6 +1272,7 @@ public final class AppState {
         defer { swapInFlightChampionId = nil }
         do {
             try await lcuService.benchSwap(championId: championId)
+            Soundscape.shared.play(.swap)
             if isAutomatic, let name = staticData.championsById[championId]?.name {
                 self.lastStatusBanner = "Took \(name) from the bench for you."
             }

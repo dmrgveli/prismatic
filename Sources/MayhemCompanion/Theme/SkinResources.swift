@@ -33,12 +33,17 @@ enum SkinTexture: String, CaseIterable, Sendable {
     var image: Image { Image(nsImage: nsImage()) }
 
     func nsImage(tint: UInt32? = nil) -> NSImage { TextureCache.shared.image(for: self, tint: tint) }
+
+    /// The materials are read again when something is drawn with them.
+    static func letGo() { TextureCache.shared.letGo() }
 }
 
 private final class TextureCache: @unchecked Sendable {
     static let shared = TextureCache()
     private let lock = NSLock()
     private var images: [String: NSImage] = [:]
+
+    func letGo() { lock.withLock { images.removeAll() } }
 
     func image(for texture: SkinTexture, tint: UInt32?) -> NSImage {
         lock.lock()

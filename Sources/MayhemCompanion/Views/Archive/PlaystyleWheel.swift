@@ -36,7 +36,8 @@ extension DNAAxis {
     }
 }
 
-/// The six sides of a player: a rose window, a star chart, a compass, a gauge, a cobweb or a plain wheel.
+/// The six sides of a player: a rose window, a star chart, a compass, a gauge, a cobweb, a plain wheel,
+/// a round stroke of ink, a brass dial, chains, a night sky or a shield.
 struct PlaystyleWheel: View {
     let axes: [DNAAxis]
     /// A second player drawn over the first.
@@ -198,6 +199,8 @@ private struct WheelFace: View, Animatable {
                 c.fill(shape(axes), RosterCraft.navy.opacity(other.isEmpty ? 0.92 : 0.8))
                 c.stroke(shape(axes), RosterCraft.gold, 2.4, join: .round)
                 for (i, axis) in axes.enumerated() { c.fill(SkinPath.circle(tip(i, R * reach(axis)), lit == i ? 7.5 : 4.5), RosterCraft.gold) }
+            default:
+                if let realm = AppTheme.skin.realm { RealmMaps.wheel(c, o, R, axes: axes, n: n, step: step, lit: lit, own: own, body: shape(axes), tip: tip, reach: reach, realm) }
             }
             if !other.isEmpty {
                 let points = other.enumerated().map { tip($0, R * reach($1)) }, color = AppTheme.skin == .mayhem ? AppTheme.fill(rival) : rival
@@ -209,7 +212,7 @@ private struct WheelFace: View, Animatable {
             }
             guard showsLabels else { return }
             for (i, axis) in axes.enumerated() {
-                let a = CGFloat(i) * step, p = CGPoint.dial(o, R + (AppTheme.skin == .bountyBoard || AppTheme.skin == .arcana ? 20 : 17), a), side = sin(a * .pi / 180)
+                let a = CGFloat(i) * step, p = CGPoint.dial(o, R + (AppTheme.skin == .bountyBoard || AppTheme.skin == .arcana || AppTheme.skin.realm != nil ? 20 : 17), a), side = sin(a * .pi / 180)
                 let text = Text(axis.title).font(AppTheme.label(labelSize)).foregroundStyle(lit == i ? AppTheme.accent : ink)
                 c.draw(text, at: p, anchor: UnitPoint(x: side > 0.3 ? 0 : (side < -0.3 ? 1 : 0.5), y: cos(a * .pi / 180) > 0.6 ? 0.9 : (cos(a * .pi / 180) < -0.6 ? 0.1 : 0.5)))
             }
@@ -244,7 +247,7 @@ struct PlaystylePanel: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(axis.title).font(AppTheme.label(16)).foregroundStyle(lit == axis.id ? AppTheme.accent : AppTheme.inkPrimary)
                         Spacer(minLength: 6)
-                        Text(axis.figure).font(AppTheme.title(19)).foregroundStyle(AppTheme.inkPrimary)
+                        Text(axis.figure).font(AppTheme.number(19)).foregroundStyle(AppTheme.inkPrimary)
                         Text(axis.meaning).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
                     }
                     .lineLimit(1)

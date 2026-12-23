@@ -266,7 +266,7 @@ struct AugmentCard: View {
             Spacer(minLength: 0)
             if !figure.isEmpty {
                 VStack(spacing: 0) {
-                    Text(figure).font(AppTheme.title(24)).foregroundStyle(color)
+                    Text(figure).font(AppTheme.number(24)).foregroundStyle(color)
                     Text(figureNote).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
                 }
                 .lineLimit(1)
@@ -344,7 +344,7 @@ struct BuildSheet: View {
             SkinHeading(title, size: 17)
             ForEach(Array(lines.enumerated()), id: \.element.id) { i, line in
                 HStack(spacing: 10) {
-                    Text(AppTheme.place(i + 1)).font(AppTheme.title(19)).foregroundStyle(i == 0 ? AppTheme.accent : AppTheme.inkSecondary).frame(width: 26, alignment: .trailing)
+                    Text(AppTheme.place(i + 1)).font(AppTheme.number(19)).foregroundStyle(i == 0 ? AppTheme.accent : AppTheme.inkSecondary).frame(width: 26, alignment: .trailing)
                     ForEach(Array(line.items.enumerated()), id: \.offset) { n, item in
                         if n > 0 { SkinGlyph(.right, size: 9).foregroundStyle(AppTheme.inkSecondary) }
                         SkinBadge(url: OPGGMetaService.itemIconURL(itemId: item), size: i == 0 ? 54 : 44, isLineArt: false)

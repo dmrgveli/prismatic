@@ -332,6 +332,7 @@ struct SelectStage: View {
         case .inGame: HudSelect(facts: facts, room: room)
         case .mayhem: MayhemSelect(facts: facts, room: room)
         case .roster: RosterSelect(facts: facts, room: room)
+        case .ionia, .piltover, .shadowIsles, .starGuardian, .freljord: RealmSelect(facts: facts, room: room)
         }
     }
 }
@@ -344,6 +345,10 @@ struct SelectPage<Below: View>: View {
     @Environment(AppState.self) private var app
 
     var body: some View {
+        if AppTheme.skin.realm != nil { RealmPage { SelectStage(facts: SelectFacts.make(app, session, order: order), room: $0) } below: { below() } } else { page }
+    }
+
+    private var page: some View {
         GeometryReader { geo in
             ScrollView {
                 VStack(spacing: 0) {

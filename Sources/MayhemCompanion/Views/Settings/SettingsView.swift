@@ -40,18 +40,74 @@ public struct SettingsView: View {
 
 private struct ThemePage: View {
     @AppStorage(SkinAmbience.storageKey) private var moves = true
+    @AppStorage(ChampionTint.storageKey) private var wearsChampion = true
+    @AppStorage(Streak.storageKey) private var showsStreak = true
+    @AppStorage(MatchFinale.storageKey) private var tellsEnd = true
+    @Environment(AppState.self) private var app
+    @Environment(\.pageWidth) private var pageWidth
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let row = pageWidth >= 1000 ? AnyLayout(HStackLayout(alignment: .top, spacing: 24)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
         ArchivePage(spacing: 30) {
             ThemePicker()
-            VStack(alignment: .leading, spacing: 0) {
-                SwitchRow("Moving scenery", note: reduceMotion ? "Off, because your Mac is set to reduce motion." : "\(movement) It rests during a match, in Low Power Mode and while another window is in front.", isOn: $moves)
-                    .disabled(reduceMotion)
+            row {
+                living
+                VStack(alignment: .leading, spacing: 24) {
+                    sounds
+                    ending
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 5)
-            .skinPlate(AppTheme.panel)
+        }
+    }
+
+    /// What makes a theme follow the day and your matches.
+    private var living: some View {
+        @Bindable var clock = DayClock.shared
+        let last = app.archiveStore.matches.first.flatMap { app.staticData.championsById[$0.championId] }
+        return SettingsSheet("A living theme", .spark) {
+            SwitchRow("Moving scenery", note: reduceMotion ? "Off, because your Mac is set to reduce motion." : "\(movement) It rests during a match, in Low Power Mode and while another window is in front.", isOn: $moves)
+                .disabled(reduceMotion)
+            SkinRule()
+            SwitchRow("Time of day", note: "Morning, noon, evening and night change the light, by the clock of your Mac.", isOn: $clock.isOn)
+            SkinRule()
+            SwitchRow("Your champion's colour", note: last.map { "The highlight comes from the champion of your last match. Right now that is \($0.name)." } ?? "The highlight comes from the champion of your last match.", isOn: $wearsChampion)
+            SkinRule()
+            SwitchRow("Winning streaks", note: "From three wins in a row the theme comes alive, more with every win. After three losses it goes quiet.", isOn: $showsStreak)
+        }
+    }
+
+    private var sounds: some View {
+        @Bindable var soundscape = Soundscape.shared
+        return SettingsSheet("Sounds", .bell) {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("Every theme has its own for a match found, a champion of yours on the bench, a swap, and the end of a match.")
+                    .font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary).fixedSize(horizontal: false, vertical: true)
+                SkinTabs(Soundscape.Volume.allCases, selection: $soundscape.volume) { $0.title }
+                if soundscape.volume != .off {
+                    FlowRow(spacing: 8, lineSpacing: 8) {
+                        ForEach([("Match found", AppSound.found), ("Bench", .bench), ("Swap", .swap), ("Victory", .victory), ("Defeat", .defeat)], id: \.0) { title, sound in
+                            Button { soundscape.play(sound) } label: { HStack(spacing: 6) { SkinGlyph(.play, size: 9); Text(title) } }.buttonStyle(EditorialOutlineButtonStyle()).help("Play the sound for \(title.lowercased())")
+                        }
+                    }
+                }
+            }
+            .padding(.top, 3)
+            .padding(.bottom, 13)
+        }
+    }
+
+    private var ending: some View {
+        SettingsSheet("The end of a match", .flag) {
+            SwitchRow("Tell me the result", note: "A scene of the theme plays when you come back from a match: one for a win, one for a loss.", isOn: $tellsEnd)
+            HStack(spacing: 9) {
+                ForEach([("Show a win", true), ("Show a loss", false)], id: \.0) { title, won in
+                    if let match = app.archiveStore.matches.first(where: { $0.isGood == won }) {
+                        Button(title) { withAnimation(.easeOut(duration: 0.3)) { app.finale = match } }.buttonStyle(EditorialOutlineButtonStyle()).help("Plays the scene with your last \(won ? "win" : "loss")")
+                    }
+                }
+            }
+            .padding(.bottom, 13)
         }
     }
 
@@ -63,6 +119,11 @@ private struct ThemePage: View {
         case .inGame: "Snow falls on the bridge, fireflies fly on the Rift, embers rise in the Arena."
         case .mayhem: "The scribbles never sit still."
         case .roster: "Snow falls on the bridge, petals on the Rift, sand blows through the Arena."
+        case .ionia: "Petals drift past the screen, and flecks of gold come off the leaf."
+        case .piltover: "Paper streamers fall over the fair while an airship passes."
+        case .shadowIsles: "Dust hangs in the light, and now and then a soul gets out of the lantern."
+        case .starGuardian: "Glitter catches the light on the page."
+        case .freljord: "Snow falls, sparks rise from the fire, and the poros fidget."
         }
     }
 }
@@ -76,6 +137,7 @@ private struct HelpersPage: View {
 
     var body: some View {
         @Bindable var app = app
+        @Bindable var rest = MatchRest.shared
         let offline = Binding { app.appearOfflineEnabled } set: { on in Task { await app.setAppearOffline(on) } }
         let isWide = pageWidth >= 1000
         let row = isWide ? AnyLayout(HStackLayout(alignment: .top, spacing: 24)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
@@ -103,7 +165,9 @@ private struct HelpersPage: View {
                         }
                     }
                     sheet("On this Mac", .monitor) {
-                        SwitchRow("Notch island", note: "Queue timer, accept and swap at the top of the screen. It hides during a match.", isOn: $app.notchDynamicIslandEnabled)
+                        SwitchRow("Notch island", note: "Queue timer, accept and swap at the top of the screen. Click the notch to open or close it. It is away during a match.", isOn: $app.notchDynamicIslandEnabled)
+                        SkinRule()
+                        SwitchRow("Rest during a match", note: "Leaves memory and processor to the game: nothing moves, pictures are dropped from memory, and pages are put away while the window is covered. Everything comes back afterwards.", isOn: $rest.isEnabled)
                         SkinRule()
                         SwitchRow("Appear offline", note: "Friends see you as offline, also in lobbies and matches.", isOn: offline)
                     }
@@ -112,7 +176,22 @@ private struct HelpersPage: View {
         }
     }
 
-    private func sheet<Rows: View>(_ title: String, _ glyph: SkinGlyph.Kind, @ViewBuilder rows: () -> Rows) -> some View {
+    private func sheet<Rows: View>(_ title: String, _ glyph: SkinGlyph.Kind, @ViewBuilder rows: @escaping () -> Rows) -> some View { SettingsSheet(title, glyph, rows: rows) }
+}
+
+/// Switches that belong together, under a heading.
+private struct SettingsSheet<Rows: View>: View {
+    let title: String
+    let glyph: SkinGlyph.Kind
+    @ViewBuilder let rows: () -> Rows
+
+    init(_ title: String, _ glyph: SkinGlyph.Kind, @ViewBuilder rows: @escaping () -> Rows) {
+        self.title = title
+        self.glyph = glyph
+        self.rows = rows
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 SkinGlyph(glyph, size: 18).foregroundStyle(AppTheme.accent)
@@ -410,7 +489,7 @@ private struct AboutPage: View {
                 EvenGrid(minimum: 270, spacing: 30) {
                     part("What it reads", "The League client on this Mac, and public win rates from OP.GG. Your matches are kept in a file on this Mac and are sent nowhere.")
                     part("What it leaves alone", "The game itself. Prismatic talks to the client only and does nothing for you once a match has started.")
-                    part("Where things come from", "Pictures, names and numbers from CommunityDragon and the League of Legends Wiki. The lettering is under the SIL Open Font License; the licences lie inside the app.")
+                    part("Where things come from", "Pictures, names and numbers from CommunityDragon and the League of Legends Wiki. Poros, cranes, streets and everything else in the five regions are the game's own models and art, made by Riot Games. The lettering comes with macOS or is under the SIL Open Font License; the licences lie inside the app. The sounds are made by the app itself.")
                 }
                 SkinRule()
                 Text("Prismatic isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.")

@@ -28,6 +28,8 @@ enum SkinType {
         let caps: CGFloat
         let fallback: String
         var liningFigures = true
+        /// Comes with macOS instead of with the app; `file` is empty and `fallback` is the face.
+        static func mac(_ name: String, _ scale: CGFloat) -> Face { Face(file: "", scale: scale, caps: 0, fallback: name) }
     }
 
     static func font(_ role: SkinTextRole, _ size: CGFloat, skin: AppSkin = ThemeState.shared.skin) -> Font {
@@ -76,6 +78,44 @@ enum SkinType {
             case .figure: return Face(file: "SedgwickAve-Regular", scale: 0.92, caps: 0.90, fallback: "MarkerFelt-Wide")
             case .display: return Face(file: "SedgwickAveDisplay-Regular", scale: 0.92, caps: 0.90, fallback: "MarkerFelt-Wide")
             }
+        case .ionia:
+            switch role {
+            case .body: return .mac("HiraMinProN-W3", 0.91)
+            case .strong, .label: return .mac("HiraMinProN-W6", 0.89)
+            case .figure: return .mac("HiraMinProN-W6", 0.94)
+            case .display: return .mac("HiraMinProN-W6", 0.98)
+            }
+        case .piltover:
+            switch role {
+            case .body: return .mac("Futura-Medium", 0.95)
+            case .strong: return .mac("Futura-Bold", 0.88)
+            case .label: return .mac("Futura-Medium", 0.98)
+            case .figure: return .mac("Futura-CondensedExtraBold", 1.08)
+            case .display: return .mac("Phosphate-Solid", 1.12)
+            }
+        case .shadowIsles:
+            switch role {
+            case .body: return .mac("HoeflerText-Regular", 1.10)
+            case .strong: return .mac("HoeflerText-Black", 1.03)
+            case .label: return .mac("HoeflerText-Regular", 1.14)
+            case .figure: return .mac("HoeflerText-Regular", 1.12)
+            // A copperplate hand, but figures that can be read.
+            case .display: return .mac("SnellRoundhand-Bold+HoeflerText-Regular", 1.20)
+            }
+        case .starGuardian:
+            switch role {
+            case .body: return .mac("ChalkboardSE-Regular", 0.97)
+            case .strong, .label: return .mac("ChalkboardSE-Bold", 0.95)
+            case .figure: return .mac("ChalkboardSE-Bold", 0.98)
+            case .display: return .mac(FontShelf.rounded + "heavy", 1.0)
+            }
+        case .freljord:
+            switch role {
+            case .body: return .mac("Seravek", 1.05)
+            case .strong, .label: return .mac("Seravek-Bold", 1.04)
+            case .figure: return .mac("Seravek-Bold", 1.04)
+            case .display: return .mac("Skia-Regular_Black", 1.0)
+            }
         case .roster:
             switch role {
             case .body: return Face(file: "Philosopher-Regular", scale: 1.10, caps: 0.66, fallback: "Optima-Regular")
@@ -89,6 +129,8 @@ enum SkinType {
 /// Loads each face once and hands out sized fonts.
 private final class FontShelf: @unchecked Sendable {
     static let shared = FontShelf()
+    /// Stands for the round version of the system face, which has no public name.
+    static let rounded = "system-rounded-"
     private struct Key: Hashable { let file: String; let weight: CGFloat?; let size: CGFloat }
 
     private let lock = NSLock()
@@ -96,10 +138,15 @@ private final class FontShelf: @unchecked Sendable {
     private var fonts: [Key: CTFont] = [:]
 
     func font(file: String, weight: CGFloat?, size: CGFloat, caps: CGFloat, scale: CGFloat, fallback: String, lining: Bool) -> CTFont {
-        let key = Key(file: file, weight: weight, size: size)
+        let key = Key(file: file.isEmpty ? fallback : file, weight: weight, size: size)
         lock.lock()
         defer { lock.unlock() }
         if let known = fonts[key] { return known }
+        if file.isEmpty {
+            let font = Self.mac(fallback, size)
+            fonts[key] = font
+            return font
+        }
         let base: CTFontDescriptor
         if let known = descriptors[file] {
             base = known ?? CTFontDescriptorCreateWithNameAndSize(fallback as CFString, size)
@@ -120,6 +167,25 @@ private final class FontShelf: @unchecked Sendable {
         let font = CTFontCreateWithFontDescriptor(CTFontDescriptorCreateCopyWithAttributes(base, attributes as CFDictionary), size, nil)
         fonts[key] = font
         return font
+    }
+
+    /// A face that comes with macOS, with figures that all stand on the line and are equally wide where the face has them.
+    private static func mac(_ name: String, _ size: CGFloat) -> CTFont {
+        if name.hasPrefix(rounded) {
+            let plain = NSFont.systemFont(ofSize: size, weight: name.hasSuffix("heavy") ? .heavy : (name.hasSuffix("bold") ? .bold : .medium))
+            return plain.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? plain
+        }
+        // Letters from the first face, figures and signs from the second.
+        if let plus = name.firstIndex(of: "+") {
+            let hand = String(name[..<plus]), plain = mac(String(name[name.index(after: plus)...]), size * 0.92)
+            guard let letters = CFCharacterSetCreateMutableCopy(nil, CTFontCopyCharacterSet(CTFontCreateWithName(hand as CFString, size, nil))) else { return plain }
+            CFCharacterSetRemoveCharactersInString(letters, "0123456789%,.:/+-–" as CFString)
+            let mixed = CTFontDescriptorCreateCopyWithAttributes(CTFontDescriptorCreateWithNameAndSize(hand as CFString, size), [kCTFontCharacterSetAttribute: letters, kCTFontCascadeListAttribute: [CTFontCopyFontDescriptor(plain)]] as CFDictionary)
+            return CTFontCreateWithFontDescriptor(mixed, size, nil)
+        }
+        let features = [[kCTFontFeatureTypeIdentifierKey: 21, kCTFontFeatureSelectorIdentifierKey: 1], [kCTFontFeatureTypeIdentifierKey: 6, kCTFontFeatureSelectorIdentifierKey: 0]]
+        let base = CTFontDescriptorCreateWithNameAndSize(name as CFString, size)
+        return CTFontCreateWithFontDescriptor(CTFontDescriptorCreateCopyWithAttributes(base, [kCTFontFeatureSettingsAttribute: features] as CFDictionary), size, nil)
     }
 
     /// Several of these faces have very tall line boxes (Eczar needs 1.8 times its size). A working copy with an

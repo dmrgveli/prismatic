@@ -3,7 +3,8 @@ import SwiftUI
 /// The loading screen on the Abyss: flat ice, navy ink, one gold bar. Champions are the only ornament.
 struct RosterCraft: SkinCraft {
     static let navy = Color(hex: 0x15212B)
-    static let gold = Color(hex: 0xE0A93B)
+    /// The colour of the loading bar. A champion may lend theirs.
+    static var gold: Color { AppTheme.isTinted ? AppTheme.accentFill : Color(hex: 0xE0A93B) }
 
     func scheme(_ s: PlateSpec, current: ColorScheme) -> ColorScheme { s.kind == .selected || s.kind == .well ? .dark : .light }
     func bleed(_ s: PlateSpec) -> CGFloat { 2 }

@@ -7,6 +7,10 @@ struct HubPage<Below: View>: View {
     @Environment(\.pageMode) private var mode
 
     var body: some View {
+        if AppTheme.skin.realm != nil { RealmPage { HubStage(facts: HubFactsStore.shared.facts(app, mode), room: $0) } below: { below() } } else { page }
+    }
+
+    private var page: some View {
         GeometryReader { geo in
             ScrollView {
                 VStack(spacing: 0) {
@@ -42,6 +46,11 @@ struct HubStage: View {
         case .inGame: HudHub(facts: facts, room: room)
         case .mayhem: MayhemHub(facts: facts, room: room)
         case .roster: RosterHub(facts: facts, room: room)
+        case .ionia: IoniaHub(facts: facts, room: room)
+        case .piltover: PiltoverHub(facts: facts, room: room)
+        case .shadowIsles: IslesHub(facts: facts, room: room)
+        case .starGuardian: StarHub(facts: facts, room: room)
+        case .freljord: FreljordHub(facts: facts, room: room)
         }
     }
 }
@@ -53,13 +62,16 @@ struct HubLink<Label: View>: View {
     let champion: Int
     /// Says more than "Open Samira" where the picture alone is not enough.
     var tip: String?
+    /// The part of the label that can be clicked.
+    var shape = AnyShape(Rectangle())
     @ViewBuilder let label: () -> Label
     @Environment(AppState.self) private var app
     @State private var isHovered = false
 
     var body: some View {
-        Button { app.openMetaChampionDetail(champion) } label: { label().contentShape(Rectangle()) }
+        Button { app.openMetaChampionDetail(champion) } label: { label().contentShape(shape) }
             .buttonStyle(.plain)
+            .contentShape(shape)
             .skinHover(isHovered)
             .onHover { isHovered = $0 }
             .help(tip ?? "Open \(app.championName(champion))")

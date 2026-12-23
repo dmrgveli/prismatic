@@ -15,7 +15,7 @@ struct SkinCrest: View {
             .accessibilityHidden(true)
     }
 
-    private struct Parts {
+    struct Parts {
         var shield: Path, inner: Path, gem: Path, facets: Path
         var crown: Path? = nil
         var feathers: [Path] = []
@@ -102,6 +102,8 @@ struct SkinCrest: View {
             for (i, feather) in p.feathers.enumerated() { c.fill(feather, RosterCraft.navy.opacity(i % 2 == 0 ? 1 : 0.72)) }
             if let crown = p.crown { c.fill(crown, RosterCraft.gold) }
             c.fill(p.shield, RosterCraft.navy); c.fill(p.inner, color); c.fill(p.gem, Color(hex: 0xFBF7EC))
+        default:
+            if let realm = skin.realm { RealmMarks.crest(c, r, p, color, line: line, seed: seed, realm) }
         }
     }
 }

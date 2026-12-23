@@ -36,7 +36,7 @@ public enum AppGameMode: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 
     public var accent: Color {
-        SkinPalette.of(ThemeState.shared.skin, self).accent
+        ThemeState.shared.palette(self).accent
     }
 
     /// Maps a Riot queueId / gameMode to one of the 3 primary app modes.
@@ -99,7 +99,14 @@ public final class ThemeState: @unchecked Sendable {
         defer { borrowed = before }
         return work()
     }
-    var palette: SkinPalette { SkinPalette.of(skin, mode) }
+    /// The highlight the last champion lends the look. Written on the main actor only, by `ChampionTint`.
+    var tint: UInt32?
+    var isBorrowed: Bool { Thread.isMainThread && borrowed != nil }
+    /// Pictures of a look show it in its own colours.
+    var shownTint: UInt32? { Thread.isMainThread && borrowed != nil ? nil : tint }
+
+    var palette: SkinPalette { palette(mode) }
+    func palette(_ mode: AppGameMode) -> SkinPalette { SkinPalette.of(skin, mode, tint: shownTint) }
     private init() {}
 }
 
@@ -109,6 +116,9 @@ public enum AppTheme {
     private static var palette: SkinPalette { ThemeState.shared.palette }
 
     static var skin: AppSkin { ThemeState.shared.skin }
+
+    /// The highlight is a champion's and not the look's own, so nothing may be painted in the usual gold.
+    static var isTinted: Bool { ThemeState.shared.shownTint != nil }
 
     // Ground
     public static var canvas: Color { palette.canvas }
@@ -172,9 +182,13 @@ public enum AppTheme {
 
     /// The same for a name somebody else chose. Blackletter capitals cannot be read in a row, so "FILTRXN" or "ARAM" gets the text face of the glass.
     static func name(_ size: CGFloat, _ text: String) -> Font {
+        if skin == .shadowIsles, text.range(of: "\\p{Lu}{2,}|[\\d#]", options: .regularExpression) != nil { return number(size) }
         guard skin == .stainedGlass, text.range(of: "\\p{Lu}{3,}", options: .regularExpression) != nil else { return title(size) }
         return SkinType.font(.strong, size)
     }
+
+    /// Large numbers and what is written with them, like "68.5% won". The copperplate hand is for words: nobody can tell its digits apart.
+    static func number(_ size: CGFloat) -> Font { skin == .shadowIsles ? SkinType.font(size >= 20 ? .figure : .strong, size) : title(size) }
 
     /// Section headings, navigation and tags.
     static func label(_ size: CGFloat) -> Font { SkinType.font(.label, size) }
@@ -560,6 +574,12 @@ public final class RemoteImageMemoryCache: @unchecked Sendable {
         let cost = max(pxW * pxH * 4, 1)
         cache.setObject(image, forKey: url as NSURL, cost: cost)
     }
+
+    /// Forgets the decoded pictures. They stay on disk.
+    func letGo() { cache.removeAllObjects() }
+
+    /// During a match only what is on the screen is worth its memory.
+    func holdLittle(_ little: Bool) { cache.totalCostLimit = (little ? 12 : 120) * 1024 * 1024 }
 
     public func loadImage(from url: URL) async -> NSImage? {
         if let mem = image(for: url) { return mem }

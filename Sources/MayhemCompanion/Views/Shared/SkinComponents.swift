@@ -228,6 +228,8 @@ struct KeyCap: View {
                     case .roster:
                         context.fill(box, RosterCraft.navy)
                         context.fill(Path(CGRect(x: r.minX, y: r.maxY - 2, width: r.width, height: 2)), RosterCraft.gold)
+                    default:
+                        if let realm = skin.realm { RealmMarks.key(context, r, ink: ink, isColored: color != nil, seed: seed, realm) }
                     }
                 }
                 .padding(-3)
@@ -253,7 +255,7 @@ struct Figure: View {
     var body: some View {
         Text(text)
             // The loud marker is for words. Its digits are hard to tell apart.
-            .font(AppTheme.skin == .mayhem ? AppTheme.font(size, .bold) : AppTheme.title(size))
+            .font(AppTheme.skin == .mayhem ? AppTheme.font(size, .bold) : AppTheme.number(size))
             .foregroundStyle(color)
             .lineLimit(1)
             .minimumScaleFactor(0.55)
@@ -512,7 +514,7 @@ struct ColumnChart: View {
     }
 
     private static func labelY(_ bar: Bar, _ bars: [Bar], _ baseline: Double?, _ height: CGFloat, joins: Bool) -> CGFloat {
-        max(9, top(bar, bars, baseline, height) - (joins ? 19 : (bar.isPeak && AppTheme.skin == .arcana ? 24 : 11)))
+        max(9, top(bar, bars, baseline, height) - (joins ? 19 : (bar.isPeak && (AppTheme.skin == .arcana || AppTheme.skin.realm != nil) ? 24 : 11)))
     }
 
     private static func draw(_ c: GraphicsContext, _ size: CGSize, _ bars: [Bar], baseline: Double?, joins: Bool, pointed: Int?) {
@@ -650,6 +652,8 @@ struct MatchDeck: View {
             case .arcana: content.rotationEffect(.degrees(Double(depth) * 0.8), anchor: .bottomLeading).offset(x: k * 5, y: k * 3)
             case .bountyBoard: content.rotationEffect(.degrees(depth == 1 ? 0.7 : -0.6)).offset(y: k * 4)
             case .mayhem: content.rotationEffect(.degrees(depth == 1 ? -0.9 : 1.1)).offset(x: k * 3, y: k * 2)
+            case .ionia: content.offset(x: k * 4, y: k * 5).opacity(1 - Double(depth) * 0.25)
+            case .starGuardian: content.rotationEffect(.degrees(Double(depth) * 1.1), anchor: .bottomLeading).offset(y: k * 4)
             default: content.offset(x: k * 6, y: k * 6).opacity(1 - Double(depth) * 0.3)
             }
         }
@@ -667,7 +671,7 @@ struct MatchDeck: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(result).font(AppTheme.font(14, .semibold)).foregroundStyle(color)
                 Text(app.championName(m.championId)).font(AppTheme.title(27)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1).minimumScaleFactor(0.6)
-                Text("\(m.kills) / \(m.deaths) / \(m.assists)").font(AppTheme.title(19)).foregroundStyle(AppTheme.inkPrimary)
+                Text("\(m.kills) / \(m.deaths) / \(m.assists)").font(AppTheme.number(19)).foregroundStyle(AppTheme.inkPrimary)
                 Text("\(m.damageToChampions.formatted()) damage, \(pace.formatted()) a minute").font(AppTheme.font(13.5)).foregroundStyle(AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.7)
             }
             Spacer(minLength: 12)
@@ -768,7 +772,7 @@ struct OrderList: View {
         VStack(spacing: 0) {
             ForEach(Array(championIds.enumerated()), id: \.element) { i, id in
                 HStack(spacing: 13) {
-                    Text(AppTheme.place(i + 1)).font(AppTheme.title(21)).foregroundStyle(i == 0 ? AppTheme.accent : AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.6).frame(width: 30, alignment: .trailing)
+                    Text(AppTheme.place(i + 1)).font(AppTheme.number(21)).foregroundStyle(i == 0 ? AppTheme.accent : AppTheme.inkSecondary).lineLimit(1).minimumScaleFactor(0.6).frame(width: 30, alignment: .trailing)
                     ChampionAvatarView(champion: app.staticData.championsById[id], size: 38, borderColor: i == 0 ? AppTheme.accent : nil)
                     Text(app.championName(id)).font(AppTheme.font(15.5, .semibold)).foregroundStyle(AppTheme.inkPrimary)
                     Spacer(minLength: 8)

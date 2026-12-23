@@ -38,7 +38,7 @@ struct PosterFacts {
 }
 
 /// One sheet about a player, made the way the look in use would make it: a church window, a tarot card, a wanted bill,
-/// a scoreboard, a gig poster or a loading screen.
+/// a scoreboard, a gig poster, a loading screen, or the work of one of the five regions.
 struct PlaystylePoster: View {
     static let size = CGSize(width: 1080, height: 1530)
     let facts: PosterFacts
@@ -53,6 +53,7 @@ struct PlaystylePoster: View {
             case .inGame: HudPoster(facts: facts)
             case .mayhem: MayhemPoster(facts: facts)
             case .roster: RosterPoster(facts: facts)
+            case .ionia, .piltover, .shadowIsles, .starGuardian, .freljord: RealmPoster(facts: facts)
             }
         }
         .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)

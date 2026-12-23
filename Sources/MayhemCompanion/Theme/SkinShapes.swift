@@ -229,6 +229,12 @@ enum SkinPath {
 // MARK: - Painting helpers
 
 extension GraphicsContext {
+    mutating func rotateAround(_ p: CGPoint, _ degrees: Double) {
+        translateBy(x: p.x, y: p.y)
+        rotate(by: .degrees(degrees))
+        translateBy(x: -p.x, y: -p.y)
+    }
+
     /// Draws through a wear pattern, so flat colour turns into felt pen, paint or stamp ink.
     func worn(_ mask: InkMask, in bounds: CGRect, _ draw: (inout GraphicsContext) -> Void) {
         drawLayer { layer in

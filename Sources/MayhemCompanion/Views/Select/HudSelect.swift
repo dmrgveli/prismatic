@@ -170,6 +170,7 @@ struct HudWorld: View {
         .padding(.top, up)
         .padding(.bottom, -HudBench.height - 6)
         .mask { LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.87), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom).padding(.top, up).padding(.bottom, -HudBench.height - 6) }
+        .overlay { DaylightVeil().padding(.top, up).padding(.bottom, -HudBench.height - 6) }
         .overlay { SkinAmbience().padding(.top, up).padding(.bottom, -HudBench.height - 6) }
         .allowsHitTesting(false)
     }

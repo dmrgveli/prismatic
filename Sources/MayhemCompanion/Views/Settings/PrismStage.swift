@@ -42,7 +42,7 @@ private enum PrismArt {
         case .arcana: [0xB5322B, 0xE0A93B, 0xF4E3B5, 0x4C8A6B, 0x3C6FA3, 0x243B63]
         case .bountyBoard: [0x9E2B20, 0xC4822B, 0xE3C26A, 0x4E7A5A, 0x2F6272, 0x3B2F4C]
         case .mayhem: [0xFF2D8A, 0xFFA51F, 0xF7EE00, 0x9BE22D, 0x19C5EE, 0xB04CFF]
-        default: spectrum
+        default: skin.realm.map(RealmMaps.prismColors) ?? spectrum
         }
     }
 
@@ -172,6 +172,8 @@ private enum PrismArt {
             for i in 0..<6 { c.fill(inside(i), colors[i].opacity(0.35)) }
             c.stroke(prism, RosterCraft.navy, 3, join: .miter)
             c.fill(Path(CGRect(x: left.x, y: left.y, width: side, height: 5)), RosterCraft.gold)
+        default:
+            if let realm = skin.realm { RealmMaps.prism(c, .init(o: o, top: top, left: left, right: right, source: source, entry: entry, exit: exit, side: side, high: high, far: far, aim: aim, prism: prism, size: size, colors: colors, band: band, inside: inside), realm) }
         }
     }
 }

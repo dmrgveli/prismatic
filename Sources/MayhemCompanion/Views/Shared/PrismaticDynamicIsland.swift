@@ -65,6 +65,14 @@ private struct AlcoveNotchShape: Shape {
 
 // MARK: - Minimal macOS Hardware Notch Dynamic Island Controller
 
+/// Tells the island to fold away before its window goes.
+@MainActor
+@Observable
+final class IslandPresence {
+    static let shared = IslandPresence()
+    var isLeaving = false
+}
+
 @MainActor
 public final class NotchDynamicIslandController {
     public static let shared = NotchDynamicIslandController()
@@ -72,42 +80,38 @@ public final class NotchDynamicIslandController {
     private var panel: AlcoveNotchPanel?
     private var screenObserver: NSObjectProtocol?
     private var currentSize: CGSize = CGSize(width: 196, height: 32)
-    private var currentXOffset: CGFloat = 0
     private var shrinking: Task<Void, Never>?
+    private var leaving: Task<Void, Never>?
 
     private init() {}
 
     public var isVisible: Bool {
-        panel?.isVisible == true
+        panel?.isVisible == true && !IslandPresence.shared.isLeaving
     }
 
     public func show(appState: AppState) {
+        leaving?.cancel()
+        leaving = nil
+        IslandPresence.shared.isLeaving = false
         if let existing = panel {
-            repositionPanel(existing, size: currentSize, xOffset: currentXOffset, animated: false)
+            place(existing)
             existing.orderFrontRegardless()
             return
         }
 
         let metrics = Self.detectNotchMetrics()
-        self.currentSize = CGSize(width: metrics.notchWidth, height: metrics.notchHeight)
-        self.currentXOffset = 0
+        currentSize = CGSize(width: metrics.notchWidth, height: metrics.notchHeight)
 
-        let rootView = NotchDynamicIslandView(
-            hasHardwareNotch: metrics.hasHardwareNotch,
-            notchWidth: metrics.notchWidth,
-            notchHeight: metrics.notchHeight,
-            onPreferredFrameChange: { [weak self] size, xOffset in self?.fit(size, xOffset) }
-        )
-        .environment(appState)
-        .environment(\.locale, InterfaceLocale.current)
+        let rootView = NotchDynamicIslandView(notchWidth: metrics.notchWidth, notchHeight: metrics.notchHeight) { [weak self] size in self?.fit(size) }
+            .environment(appState)
+            .environment(\.locale, InterfaceLocale.current)
 
         let hosting = FirstMouseHostingView(rootView: rootView)
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
 
-        let initialFrame = Self.frameFlushAtTopNotch(size: currentSize, xOffset: 0)
         let p = AlcoveNotchPanel(
-            contentRect: initialFrame,
+            contentRect: Self.frameFlushAtTopNotch(size: currentSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -119,11 +123,11 @@ public final class NotchDynamicIslandController {
         p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false
-        p.ignoresMouseEvents = false
+        // `ignoresMouseEvents` stays untouched: once it is set, clear parts of the window would swallow clicks meant for what lies below.
         p.isMovable = false
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-        p.setFrame(initialFrame, display: true)
+        place(p)
         p.orderFrontRegardless()
         self.panel = p
 
@@ -135,100 +139,111 @@ public final class NotchDynamicIslandController {
             ) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, let panel = self.panel else { return }
-                    self.repositionPanel(panel, size: self.currentSize, xOffset: self.currentXOffset, animated: false)
+                    self.place(panel)
                 }
             }
         }
     }
 
+    /// Folds into the notch, then takes the window and its pictures out of memory.
     public func hide() {
-        panel?.orderOut(nil)
+        guard panel != nil, leaving == nil else { return }
+        IslandPresence.shared.isLeaving = true
+        leaving = Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            shrinking?.cancel()
+            panel?.orderOut(nil)
+            panel?.contentView = nil
+            panel = nil
+            leaving = nil
+        }
     }
 
-    /// Grows at once and shrinks only after the plate has folded away.
-    private func fit(_ size: CGSize, _ xOffset: CGFloat) {
-        guard let panel, size != currentSize || xOffset != currentXOffset else { return }
+    /// Grows at once and shrinks only after the island has folded away.
+    private func fit(_ size: CGSize) {
+        guard let panel, size != currentSize else { return }
         let shrinks = size.height < currentSize.height
-        (currentSize, currentXOffset) = (size, xOffset)
+        currentSize = size
         shrinking?.cancel()
-        guard shrinks else { return repositionPanel(panel, size: size, xOffset: xOffset, animated: false) }
+        guard shrinks else { return place(panel) }
         shrinking = Task {
             try? await Task.sleep(for: .milliseconds(520))
-            if !Task.isCancelled { repositionPanel(panel, size: size, xOffset: xOffset, animated: false) }
+            if !Task.isCancelled { place(panel) }
         }
     }
 
-    private func repositionPanel(_ panel: AlcoveNotchPanel, size: CGSize, xOffset: CGFloat, animated: Bool) {
-        let target = Self.frameFlushAtTopNotch(size: size, xOffset: xOffset)
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.20
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(target, display: true)
-            }
-        } else {
-            panel.setFrame(target, display: true)
-        }
+    private func place(_ panel: AlcoveNotchPanel) {
+        panel.setFrame(Self.frameFlushAtTopNotch(size: currentSize), display: true)
     }
 
     private static func targetScreen() -> NSScreen? {
         NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    private static func detectNotchMetrics() -> (hasHardwareNotch: Bool, notchWidth: CGFloat, notchHeight: CGFloat) {
+    private static func detectNotchMetrics() -> (notchWidth: CGFloat, notchHeight: CGFloat) {
         guard let screen = targetScreen() else {
-            return (false, 150, 28)
+            return (150, 28)
         }
         let topInset = screen.safeAreaInsets.top
         if topInset > 0,
            let leftArea = screen.auxiliaryTopLeftArea,
            let rightArea = screen.auxiliaryTopRightArea {
             let physicalWidth = max(160, screen.frame.width - leftArea.width - rightArea.width)
-            return (true, physicalWidth, topInset)
+            return (physicalWidth, topInset)
         }
         let menuBarHeight = max(24, screen.frame.maxY - screen.visibleFrame.maxY)
-        return (false, 140, min(menuBarHeight, 28))
+        return (140, min(menuBarHeight, 28))
     }
 
-    private static func frameFlushAtTopNotch(size: CGSize, xOffset: CGFloat) -> NSRect {
+    private static func frameFlushAtTopNotch(size: CGSize) -> NSRect {
         guard let screen = targetScreen() else {
             return NSRect(x: 400, y: 800, width: size.width, height: size.height)
         }
-        let x = round(screen.frame.midX - size.width / 2.0 + xOffset)
+        let x = round(screen.frame.midX - size.width / 2.0)
         let y = round(screen.frame.maxY - size.height)
         return NSRect(x: x, y: y, width: size.width, height: size.height)
     }
 }
 
+/// Stays as black as the notch while it is pressed.
+private struct NotchButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
 // MARK: - The island
 
-/// A black bar that belongs to the notch, with what matters right now hanging below it on the skin's own material.
+/// A black bar that belongs to the notch. A click on it lets down what matters right now, another one pulls it up again.
 public struct NotchDynamicIslandView: View {
     @Environment(AppState.self) private var app
-    let hasHardwareNotch: Bool
     let notchWidth: CGFloat
     let notchHeight: CGFloat
-    let onPreferredFrameChange: (CGSize, CGFloat) -> Void
+    let onPreferredFrameChange: (CGSize) -> Void
 
     @State private var isOpened = Self.startsOpen
+    @State private var seed = SkinSeed.next()
     #if DEBUG
     static var startsOpen = false
     #else
     private static let startsOpen = false
     #endif
 
-    private enum Moment: Equatable { case readyCheck, champSelect, queue, idle }
+    /// `bench`: there is something to choose. `select`: champ select without a bench, on the other maps or before it fills.
+    private enum Moment: Equatable { case readyCheck, bench, select, queue, idle }
+
+    private var isLeaving: Bool { IslandPresence.shared.isLeaving }
 
     private var moment: Moment {
+        if isLeaving { return .idle }
         switch app.gameflowPhase {
-        case .readyCheck: .readyCheck
-        case .champSelect where app.champSelectSession != nil: .champSelect
-        case .matchmaking: .queue
-        default: .idle
+        case .readyCheck: return .readyCheck
+        case .champSelect where app.champSelectSession != nil: return champions.count > 1 ? .bench : .select
+        case .matchmaking: return .queue
+        default: return .idle
         }
     }
 
-    private var isOpen: Bool { moment == .readyCheck || (moment != .queue && isOpened) }
+    private var isOpen: Bool { isOpened && !isLeaving }
 
     /// Yours first, then what you can take.
     private var champions: [Int] {
@@ -238,99 +253,112 @@ public struct NotchDynamicIslandView: View {
         return ids
     }
 
-    private var columns: Int { champions.count <= 7 ? max(6, champions.count) : min(8, (champions.count + 1) / 2) }
+    private var hasHeld: Bool { (app.champSelectSession?.localPlayer?.championId ?? 0) > 0 }
 
-    /// Room around the plate for its shadow and what sticks out of it.
-    private static let margin = EdgeInsets(top: 9, leading: 20, bottom: 22, trailing: 20)
-
-    private var plateSize: CGSize {
+    /// The size of what hangs below, without the room for its shadow.
+    private var bodySize: CGSize {
         switch moment {
-        case .readyCheck: CGSize(width: 396, height: 76)
-        case .champSelect: CGSize(width: CGFloat(columns) * 48 + 24, height: 42 + CGFloat(max(1, (champions.count + columns - 1) / columns)) * 48 + 16)
-        case .idle: CGSize(width: 432, height: 76)
-        case .queue: .zero
+        case .bench: IslandPlan(AppTheme.skin, count: champions.count, hasHeld: hasHeld).size
+        case .readyCheck: CGSize(width: (app.autoReadyCheckEnabled ? 246 : 292) + (AppTheme.skin == .ionia ? 34 : 0), height: 46 + hookGap)
+        default: CGSize(width: 344, height: 50 + hookGap)
         }
     }
 
-    private var barWidth: CGFloat {
-        switch moment {
-        case .queue: notchWidth + 64
-        case .champSelect where !isOpen: notchWidth + 84
-        default: notchWidth
+    /// Between the notch and a plate with buttons.
+    private var hookGap: CGFloat {
+        switch AppTheme.skin {
+        case .inGame: 4
+        case .roster: 1
+        default: 8
         }
     }
 
+    // MARK: Size
+
+    private var ears: (left: CGFloat, right: CGFloat) {
+        switch moment {
+        case .queue: (0, 50)
+        case .bench, .select: (36, 46)
+        default: (0, 0)
+        }
+    }
+
+    private var barWidth: CGFloat { notchWidth + ears.left + ears.right }
+
+    /// The window stays centred under the notch, also when only one ear sticks out. Its clear parts let clicks through.
     private var frame: CGSize {
-        let margin = Self.margin
-        return isOpen ? CGSize(width: max(barWidth, plateSize.width + margin.leading + margin.trailing), height: notchHeight + plateSize.height + margin.top + margin.bottom) : CGSize(width: barWidth, height: notchHeight)
+        let bleed = IslandCraft.bleed * 2, closed = notchWidth + max(ears.left, ears.right) * 2
+        return isOpen ? CGSize(width: max(closed, bodySize.width + bleed), height: notchHeight + bodySize.height + bleed) : CGSize(width: closed, height: notchHeight)
     }
-
-    /// Only the ear with the clock sticks out while you wait for a match.
-    private var shift: CGFloat { moment == .queue ? 32 : 0 }
 
     public var body: some View {
         let skin = AppTheme.skin, frame = frame
-        VStack(spacing: 0) {
-            bar.frame(width: barWidth, height: notchHeight)
-            if isOpen {
-                Group {
-                    switch moment {
-                    case .readyCheck: readyCheck
-                    case .champSelect: bench
-                    default: switches
+        ZStack(alignment: .top) {
+            // The mask stands still while the island moves, so it comes out of the notch and never crosses the menu bar.
+            ZStack(alignment: .top) {
+                if isOpen {
+                    Group {
+                        switch moment {
+                        case .readyCheck: plate { readyCheck }
+                        case .bench: bench
+                        default: plate { switches }
+                        }
                     }
+                    .frame(width: bodySize.width, height: bodySize.height)
+                    .padding(.horizontal, IslandCraft.bleed)
+                    .transition(skin.islandDrop)
                 }
-                .frame(width: plateSize.width, height: plateSize.height)
-                .skinPlate(AppTheme.panel, moment == .readyCheck ? AppTheme.accent : .clear)
-                .environment(\.skinGroundIsPainted, true)
-                .padding(Self.margin)
-                .transition(skin.reveal)
             }
+            .frame(width: frame.width, height: max(0, frame.height - notchHeight), alignment: .top)
+            .clipped()
+            .padding(.top, notchHeight)
+            bar.frame(width: barWidth, height: notchHeight).offset(x: (ears.right - ears.left) / 2)
         }
         .frame(width: frame.width, height: frame.height, alignment: .top)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, skin.groundScheme)
         .environment(\.modeAccent, app.selectedMode.accent)
-        .onAppear { onPreferredFrameChange(frame, shift) }
-        .onChange(of: frame) { onPreferredFrameChange(self.frame, shift) }
-        .onChange(of: shift) { onPreferredFrameChange(self.frame, shift) }
-        .onChange(of: moment) { old, new in
-            // Opens by itself when there is something to decide.
-            if new == .champSelect || old == .champSelect { withAnimation(AppTheme.skin.arrive) { isOpened = new == .champSelect } }
+        .onAppear { onPreferredFrameChange(frame) }
+        .onChange(of: frame) { onPreferredFrameChange(self.frame) }
+        .onChange(of: moment) { _, new in
+            // Opens by itself when there is something to decide, and gets out of the way when there is not.
+            withAnimation(AppTheme.skin.arrive) { isOpened = new == .bench || new == .readyCheck }
         }
+        .onChange(of: isLeaving) { if isLeaving { withAnimation(AppTheme.skin.arrive) { isOpened = false } } }
     }
 
     // MARK: The bar
 
     private var bar: some View {
         Button {
-            guard moment != .readyCheck, moment != .queue else { return }
             withAnimation(AppTheme.skin.arrive) { isOpened.toggle() }
         } label: {
             AlcoveNotchShape(topCornerRadius: 7, bottomCornerRadius: 10).fill(.black)
                 .overlay(alignment: .trailing) {
-                    switch moment {
-                    case .queue:
-                        SkinTicker(every: 1) { time in Text(waited(time)).font(AppTheme.font(13, .semibold)).monospacedDigit().foregroundStyle(AppTheme.accent) }.frame(width: 58).padding(.trailing, 6)
-                    case .champSelect where !isOpen:
-                        HStack(spacing: 4) {
-                            SkinGlyph(.cards, size: 13)
-                            Text("\(max(0, champions.count - 1))").font(AppTheme.font(13, .semibold)).monospacedDigit()
+                    Group {
+                        switch moment {
+                        case .queue:
+                            SkinTicker(every: 1) { time in Text(waited(time)).foregroundStyle(AppTheme.accent) }
+                        case .bench, .select:
+                            if let session = app.champSelectSession { SelectCountdown(session: session) { text, _, isLate in Text(text).foregroundStyle(isLate ? AppTheme.loss : AppTheme.accent) } }
+                        default: EmptyView()
                         }
-                        .foregroundStyle(AppTheme.accent)
-                        .frame(width: 40)
-                        .padding(.trailing, 4)
-                    default: EmptyView()
                     }
+                    .font(AppTheme.font(13, .semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(width: max(0, ears.right - 6))
+                    .padding(.trailing, 9)
                 }
                 .overlay(alignment: .leading) {
-                    if moment == .champSelect, !isOpen, let id = app.champSelectSession?.localPlayer?.championId, id > 0 {
-                        ChampionAvatarView(champion: app.staticData.championsById[id], size: 20).frame(width: 40).padding(.leading, 4)
+                    if ears.left > 0, let id = app.champSelectSession?.localPlayer?.championId, id > 0 {
+                        ChampionAvatarView(champion: app.staticData.championsById[id], size: 20).frame(width: ears.left - 6).padding(.leading, 9)
                     }
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NotchButtonStyle())
         .environment(\.colorScheme, .dark)
         .accessibilityLabel(isOpen ? "Close the island" : "Open the island")
     }
@@ -342,76 +370,105 @@ public struct NotchDynamicIslandView: View {
 
     // MARK: What hangs below
 
-    private var readyCheck: some View {
-        HStack(spacing: 13) {
-            MapGlyph(app.selectedMode).foregroundStyle(AppTheme.accent).frame(width: 34, height: 34)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Match found").font(AppTheme.title(20)).foregroundStyle(AppTheme.inkPrimary)
-                Text(app.autoReadyCheckEnabled ? "Prismatic accepts for you" : app.selectedMode.displayName).font(AppTheme.font(13)).foregroundStyle(AppTheme.inkSecondary)
+    /// Buttons lie on the skin's own sheet, which is hooked, chained or taped to the notch.
+    private func plate<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        let skin = AppTheme.skin, size = bodySize, gap = hookGap, bar = barWidth, b = IslandCraft.bleed
+        return content()
+            .padding(.horizontal, 14)
+            .frame(width: size.width, height: size.height - gap)
+            .skinPlate(AppTheme.panel, moment == .readyCheck ? AppTheme.accent : .clear)
+            .environment(\.skinIsStill, true)
+            .environment(\.skinGroundIsPainted, true)
+            .padding(.top, gap)
+            .overlay {
+                Canvas { context, _ in
+                    context.translateBy(x: b, y: b)
+                    IslandCraft.hang(context, skin, size.width, bar: bar, gap: gap)
+                }
+                .padding(-b)
+                .allowsHitTesting(false)
             }
-            .lineLimit(1)
-            Spacer(minLength: 4)
-            Button("Accept") { Task { await app.acceptReadyCheckNow() } }.buttonStyle(EditorialPrimaryButtonStyle())
-            Button("Decline") { Task { await app.declineReadyCheckNow() } }.buttonStyle(EditorialOutlineButtonStyle())
+    }
+
+    private var readyCheck: some View {
+        HStack(spacing: 10) {
+            Text(app.autoReadyCheckEnabled ? "Accepting for you" : "Match found").font(AppTheme.title(17)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1).minimumScaleFactor(0.7)
+            Spacer(minLength: 0)
+            if !app.autoReadyCheckEnabled { Button("Accept") { Task { await app.acceptReadyCheckNow() } }.buttonStyle(EditorialPrimaryButtonStyle()).fixedSize() }
+            Button("Decline") { Task { await app.declineReadyCheckNow() } }.buttonStyle(EditorialOutlineButtonStyle()).fixedSize()
         }
-        .padding(.horizontal, 16)
     }
 
     private var bench: some View {
         let ids = champions, held = app.champSelectSession?.localPlayer?.championId ?? 0
         let facts = app.champSelectSession.map { SelectFacts.make(app, $0, order: .best) }
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 10) {
-                Text(facts?.headline(app) ?? "").font(AppTheme.title(16)).foregroundStyle(AppTheme.inkPrimary).lineLimit(1).minimumScaleFactor(0.7)
-                Spacer(minLength: 0)
-                if let session = app.champSelectSession { SelectCountdown(session: session) { text, _, isLate in Text(text).font(AppTheme.title(16)).monospacedDigit().foregroundStyle(isLate ? AppTheme.loss : AppTheme.accent) } }
+        let options = Dictionary(uniqueKeysWithValues: ((facts?.options ?? []) + [facts?.held].compactMap { $0 }).map { ($0.id, $0) })
+        let best = facts?.best.flatMap { best in ids.firstIndex(of: best.id) }
+        let plan = IslandPlan(AppTheme.skin, count: ids.count, hasHeld: held > 0, rates: ids.map { options[$0]?.rate ?? 50 })
+        let bar = barWidth, seed = seed
+        return ZStack(alignment: .topLeading) {
+            layer { IslandCraft.back($0, plan, bar: bar, best: best, seed: seed) }
+            if let session = app.champSelectSession {
+                SelectCountdown(session: session) { _, share, isLate in layer { IslandCraft.time($0, plan, share: share, isLate: isLate) } }
             }
-            .frame(height: 24)
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(stride(from: 0, to: ids.count, by: columns)), id: \.self) { start in
-                    HStack(spacing: 8) {
-                        ForEach(ids[start..<min(ids.count, start + columns)], id: \.self) { id in
-                            Button { Task { await app.benchSwap(championId: id) } } label: {
-                                ChampionAvatarView(champion: app.staticData.championsById[id], size: 40, borderColor: id == held ? AppTheme.accent : (id == facts?.best?.id ? AppTheme.win : nil))
-                                    .opacity(app.swapInFlightChampionId == id ? 0.5 : 1)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(PressStyle())
-                            .disabled(id == held || app.swapInFlightChampionId != nil)
-                            .help(id == held ? "You are holding \(app.championName(id))" : "Take \(app.championName(id))")
-                        }
-                    }
+            ForEach(Array(ids.enumerated()), id: \.element) { i, id in
+                let box = plan.frame(i)
+                Button { Task { await app.benchSwap(championId: id) } } label: {
+                    IslandFace(champion: app.staticData.championsById[id], size: box.size, isHeld: id == held, isBest: i == best, place: i)
+                        .opacity(app.swapInFlightChampionId == id ? 0.5 : 1)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(PressStyle())
+                .disabled(id == held || app.swapInFlightChampionId != nil)
+                .help(id == held ? "You are holding \(app.championName(id))" : "Take \(app.championName(id))\n\(options[id].map { "\($0.value), \($0.note)" } ?? "")")
+                .accessibilityLabel(id == held ? "You are holding \(app.championName(id))" : "Take \(app.championName(id))")
+                .offset(x: box.minX, y: box.minY)
+                .transition(.scale(scale: 0.5).combined(with: .opacity))
             }
+            if let best { layer { IslandCraft.mark($0, plan, best: best) } }
         }
-        .padding(.horizontal, 16)
+        .frame(width: plan.size.width, height: plan.size.height, alignment: .topLeading)
+        .animation(AppTheme.skin.select, value: ids)
+    }
+
+    /// A drawing over the whole island that never catches the pointer.
+    private func layer(_ draw: @escaping (GraphicsContext) -> Void) -> some View {
+        let b = IslandCraft.bleed
+        return Canvas { context, _ in
+            context.translateBy(x: b, y: b)
+            draw(context)
+        }
+        .padding(-b)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var switches: some View {
-        HStack(spacing: 16) {
-            Button("Open Prismatic") {
+        HStack(spacing: 14) {
+            Button("Open app") {
                 AppDelegate.focusMainWindow()
                 withAnimation(AppTheme.skin.arrive) { isOpened = false }
             }
             .buttonStyle(EditorialPrimaryButtonStyle())
+            .fixedSize()
             Spacer(minLength: 0)
-            lever("Auto accept", app.autoReadyCheckEnabled) { app.autoReadyCheckEnabled.toggle() }
-            lever("Offline", app.appearOfflineEnabled) { Task { await app.setAppearOffline(!app.appearOfflineEnabled) } }
-            lever("Mini panel", FloatingChampSelectController.shared.isVisible) { app.toggleFloatingChampSelect() }
+            lever("Auto accept", "Accept matches for you", app.autoReadyCheckEnabled) { app.autoReadyCheckEnabled.toggle() }
+            lever("Offline", "Appear offline", app.appearOfflineEnabled) { Task { await app.setAppearOffline(!app.appearOfflineEnabled) } }
+            lever("Mini panel", "The small window above the client", FloatingChampSelectController.shared.isVisible) { app.toggleFloatingChampSelect() }
         }
-        .padding(.horizontal, 16)
     }
 
-    private func lever(_ title: String, _ isOn: Bool, _ action: @escaping () -> Void) -> some View {
+    private func lever(_ title: String, _ help: String, _ isOn: Bool, _ action: @escaping () -> Void) -> some View {
         Button { withAnimation(AppTheme.skin.select) { action() } } label: {
-            VStack(spacing: 6) {
-                Text(title).font(AppTheme.font(13)).foregroundStyle(isOn ? AppTheme.inkPrimary : AppTheme.inkSecondary)
-                SkinToggle(isOn: isOn, height: 17)
+            VStack(spacing: 4) {
+                Text(title).font(AppTheme.font(12.5)).foregroundStyle(isOn ? AppTheme.inkPrimary : AppTheme.inkSecondary)
+                SkinToggle(isOn: isOn, height: 14)
             }
             .fixedSize()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title), \(isOn ? "on" : "off")")
+        .help(help)
+        .accessibilityLabel("\(help), \(isOn ? "on" : "off")")
     }
 }

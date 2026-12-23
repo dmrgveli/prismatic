@@ -14,6 +14,7 @@ enum SkinChart {
             case .inGame: c.stroke(SkinPath.line(a, b), isBase ? AppTheme.hairlineStrong : line, isBase ? 1.2 : 0.7)
             case .mayhem: c.stroke(SkinPath.freehand(a, b, seed: seed + i, wobble: 1), AppTheme.inkPrimary.opacity(isBase ? 0.95 : 0.2), isBase ? 2.4 : 1.2, cap: .round)
             case .roster: c.stroke(SkinPath.line(a, b), AppTheme.inkPrimary.opacity(isBase ? 1 : 0.18), isBase ? 1.6 : 0.8, dash: isBase ? [] : [4, 4])
+            default: if let realm = skin.realm { RealmMarks.grid(c, a, b, isBase: isBase, seed: seed + i, realm) }
             }
         }
     }
@@ -51,6 +52,8 @@ enum SkinChart {
         case .roster:
             if isFilled { c.fill(area, fill.opacity(0.20)) }
             c.stroke(path, fill, width * 1.3, join: .miter)
+        default:
+            if let realm = skin.realm { RealmMarks.line(c, points, area: area, box: box, base: base, color: color, fill: fill, width: width, isFilled: isFilled, seed: seed, realm) }
         }
     }
 
@@ -101,6 +104,8 @@ enum SkinChart {
         case .roster:
             c.fill(box, fill.opacity(isLit ? 1 : 0.82))
             c.fill(Path(CGRect(x: r.minX, y: r.minY, width: r.width, height: min(3, r.height))), AppTheme.inkPrimary)
+        default:
+            if let realm = skin.realm { RealmMarks.column(c, r, fill, isLit: isLit, seed: seed, realm) }
         }
     }
 
@@ -125,6 +130,8 @@ enum SkinChart {
             c.stroke(SkinPath.ragged(p, k * 1.15, seed: seed, rough: 0.7, points: 10), AppTheme.inkPrimary, 1.2)
         case .roster:
             c.fill(Path(CGRect(center: p, radius: k)), fill)
+        default:
+            if let realm = AppTheme.skin.realm { RealmMarks.dot(c, p, k, fill, seed: seed, realm) }
         }
     }
 
@@ -148,6 +155,8 @@ enum SkinChart {
             c.stroke(Path(r.insetBy(dx: 0.5, dy: 0.5)), AppTheme.inkPrimary.opacity(on ? 0.6 : 0.2), 0.8)
         case .roster:
             c.fill(Path(r), on ? fill.opacity(k) : AppTheme.inkPrimary.opacity(0.07))
+        default:
+            if let realm = AppTheme.skin.realm { RealmMarks.cell(c, r, fill, on: on, strength: strength, k: k, seed: seed, realm) }
         }
     }
 }

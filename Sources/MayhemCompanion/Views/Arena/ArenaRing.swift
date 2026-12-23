@@ -26,7 +26,7 @@ struct ArenaRing: View {
                     let isOn = place == i, spot = CGPoint.dial(o, rim * (1 + RingArt.field) / 2, CGFloat(i) * 360 / CGFloat(n))
                     Button { pick(i) } label: {
                         VStack(spacing: -1) {
-                            Text(AppTheme.place(i + 1)).font(AppTheme.title(side * 0.052)).foregroundStyle(isOn || pointed == i ? AppTheme.accent : AppTheme.inkPrimary)
+                            Text(AppTheme.place(i + 1)).font(AppTheme.number(side * 0.052)).foregroundStyle(isOn || pointed == i ? AppTheme.accent : AppTheme.inkPrimary)
                             Text("\(counts[i])×").font(AppTheme.font(max(11, side * 0.033), .semibold)).foregroundStyle(AppTheme.inkSecondary)
                         }
                         .lineLimit(1)
@@ -38,7 +38,7 @@ struct ArenaRing: View {
                     .accessibilityLabel("\(HubFacts.ordinal(i + 1)), \(counts[i]) times")
                     .accessibilityAddTraits(isOn ? .isSelected : [])
                 }
-                .environment(\.colorScheme, skin == .stainedGlass || skin == .inGame ? .dark : .light)
+                .environment(\.colorScheme, skin == .stainedGlass || skin == .inGame || skin == .shadowIsles ? .dark : .light)
             }
         }
         .aspectRatio(1, contentMode: .fit)
@@ -225,6 +225,8 @@ enum RingArt {
             c.stroke(SkinPath.circle(o, R - 1.5), RosterCraft.navy, 3)
             c.fill(SkinPath.circle(o, inner), RosterCraft.navy)
             c.fill(SkinPath.diamond(o, inner * 0.36, inner * 0.36), RosterCraft.gold)
+        default:
+            if let realm = skin.realm { RealmMaps.ring(c, o, R: R, F: F, inner: inner, parts: parts, lit: lit, k: k, step: step, color: color, reach: reach, shine: shine, slice: slice, realm) }
         }
     }
 
@@ -265,7 +267,7 @@ struct ArenaPlaces: View {
         let stats = MatchArchiveService.aggregateByChampion(picked).sorted { $0.games > $1.games }.prefix(pageWidth > 1080 ? 9 : 6), games = Double(max(1, picked.count))
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(place.map { HubFacts.ordinal($0 + 1) } ?? "Every place").font(AppTheme.title(32)).foregroundStyle(AppTheme.inkPrimary)
+                Text(place.map { HubFacts.ordinal($0 + 1) } ?? "Every place").font(AppTheme.name(32, place == nil ? "" : "1")).foregroundStyle(AppTheme.inkPrimary)
                 if place != nil { Text("\(picked.count) of \(matches.count) games").font(AppTheme.font(16, .semibold)).foregroundStyle(AppTheme.inkSecondary) } else { Text("Press a place on the ring").font(AppTheme.font(15)).foregroundStyle(AppTheme.inkSecondary) }
                 Spacer(minLength: 0)
                 if place != nil { Button("Every place") { withAnimation(AppTheme.skin.select) { place = nil } }.buttonStyle(EditorialOutlineButtonStyle()) }
